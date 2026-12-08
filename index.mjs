@@ -97,7 +97,19 @@ function normalizePluginOptions(options) {
     raw.timeoutMs <= 600_000
       ? raw.timeoutMs
       : undefined;
-  return { maxConcurrency, timeoutMs };
+  const maxImages =
+    Number.isInteger(raw.maxImages) &&
+    raw.maxImages >= 1 &&
+    raw.maxImages <= 256
+      ? raw.maxImages
+      : 24;
+  const maxPromptBytes =
+    Number.isInteger(raw.maxPromptBytes) &&
+    raw.maxPromptBytes >= 0 &&
+    raw.maxPromptBytes <= 16 * 1024 * 1024
+      ? raw.maxPromptBytes
+      : 0;
+  return { maxConcurrency, timeoutMs, maxImages, maxPromptBytes };
 }
 
 const GeminiAppPlugin = async (input = {}, options = {}) => {
@@ -134,6 +146,8 @@ const GeminiAppPlugin = async (input = {}, options = {}) => {
           fetch: createGeminiFetch(getAuth, {
             getOption,
             timeoutMs: pluginOptions.timeoutMs,
+            maxImages: pluginOptions.maxImages,
+            maxPromptBytes: pluginOptions.maxPromptBytes,
           }),
         };
       },

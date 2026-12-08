@@ -63,16 +63,24 @@ These are numbers, set as JSON; they are separate from the Off/On switches above
 ```json
 {
   "maxConcurrency": 4,
-  "timeoutMs": 120000
+  "timeoutMs": 120000,
+  "maxImages": 24,
+  "maxPromptBytes": 0
 }
 ```
 
 - `maxConcurrency`: default per-account concurrency declared by the plugin (`1`–`64`). A concurrency value saved on the provider in Magpie's routing/editor still overrides it.
 - `timeoutMs`: native turn timeout in milliseconds (`5000`–`600000`). `GEMINI_TURN_TIMEOUT_MS` is used when this option is absent.
+- `maxImages`: maximum images per request (`1`–`256`, default `24`). Extra images are replaced with an omitted-image notice.
+- `maxPromptBytes`: extra prompt size limit in bytes (`0`–`16777216`, `0` = no extra limit). The core contract still enforces its own 4 MiB maximum.
 
 ### MCP
 
 MCP is **not part of this provider plugin**. Magpie has its own MCP hub under **Library → MCP**; use that to connect MCP servers. The upstream gateway's `POST /mcp` endpoint belongs to its self-hosted gateway, not to the Magpie provider plugin.
+
+### Upstream gateway-only settings
+
+These upstream settings have no equivalent in a provider plugin and are handled by Magpie itself or are unsupported by the upstream core: `host` / `port`, `mcpEnabled`, `queueWaitMs` / `queueMaxPending` (use Magpie routing queue settings), `downgradeBackoffRetries`, `prefixCacheEnabled` / `continuation` (the upstream core intentionally rejects continuation), `sessionTtlMs` / `maxSessions`, and `maxBodyBytes`.
 
 ## Authentication & Privacy
 

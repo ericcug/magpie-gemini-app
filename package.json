@@ -42,7 +42,9 @@
     "maxConcurrency": 4,
     "options": {
       "maxConcurrency": 4,
-      "timeoutMs": 120000
+      "timeoutMs": 120000,
+      "maxImages": 24,
+      "maxPromptBytes": 0
     },
     "summary": {
       "en": "Direct native HTTP/2 Google Gemini App provider with official quota windows and multi-account support.",

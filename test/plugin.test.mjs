@@ -344,6 +344,36 @@ describe('sanitizeChatRequest & cloakChatBody', () => {
     ).not.toThrow();
   });
 
+  test('respects a configurable image count limit', () => {
+    const { body } = _internal.sanitizeChatRequest(
+      {
+        model: 'gemini-hydrogen',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Compare' },
+              {
+                type: 'image_url',
+                image_url: { url: `data:image/png;base64,${VALID_PNG_BASE64}` },
+              },
+              {
+                type: 'image_url',
+                image_url: { url: `data:image/jpeg;base64,${VALID_JPEG_BASE64}` },
+              },
+            ],
+          },
+        ],
+      },
+      { maxImages: 1 },
+    );
+    expect(body.messages[0].content[1].type).toBe('image_url');
+    expect(body.messages[0].content[2]).toEqual({
+      type: 'text',
+      text: '[Image omitted: exceeded 1-image limit]',
+    });
+  });
+
   test('maps Anthropic thinking and omits thinking fields on gemini-auto', () => {
     const disabled = _internal.sanitizeChatRequest({
       model: 'gemini-hydrogen',
@@ -709,6 +739,20 @@ describe('createGeminiFetch end-to-end with mocked openTurn', () => {
     expect(remote.status).toBe(403);
     expect((await remote.json()).error.code).toBe('REMOTE_IMAGES_DISABLED');
     expect(turns).toBe(0);
+
+    const smallPrompt = _internal.createGeminiFetch(
+      async () => ({ type: 'oauth', access: 'tok' }),
+      { maxPromptBytes: 16 },
+    );
+    const tooLarge = await smallPrompt('https://x/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'gemini-hydrogen',
+        messages: [{ role: 'user', content: 'This prompt is longer than 16 bytes.' }],
+      }),
+    });
+    expect(tooLarge.status).toBe(413);
+    expect((await tooLarge.json()).error.code).toBe('PROMPT_SIZE_LIMIT');
   });
 });
 
