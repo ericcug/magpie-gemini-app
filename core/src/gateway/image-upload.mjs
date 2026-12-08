@@ -2,14 +2,14 @@ import crypto from 'node:crypto';
 import { protocolError } from '../tool-protocol.mjs';
 import { MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES } from '../image-input.mjs';
 import { connectHttp2 } from './outbound-proxy.mjs';
-import { GATEWAY_USER_AGENT } from '../../native-wire/robin-current.mjs';
+import { GATEWAY_USER_AGENT, NATIVE_ATTACHMENT_EXTENSIONS } from '../../native-wire/robin-current.mjs';
 
 const ORIGIN = 'https://push.clients6.google.com';
 export const DEFAULT_UPLOAD_CONCURRENCY = 8;
 export const DEFAULT_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
 export const MAX_UPLOAD_TIMEOUT_MS = 600_000;
 const fail = (suffix, status = 502) => { throw protocolError(`NATIVE_IMAGE_UPLOAD_${suffix}`, status); };
-const mimeTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const mimeTypes = new Set(Object.keys(NATIVE_ATTACHMENT_EXTENSIONS));
 const drainError = () => {};
 
 /** Ephemeral in-memory per-account hash -> blobId LRU cache. Never stores image bytes or persists to disk. */

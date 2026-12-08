@@ -3,6 +3,8 @@
 // No network access, no HTML execution, no SSRF fetching.
 
 import { parse } from "../../native-wire/protobuf.mjs";
+import { isSafeWebUrl } from "../image-url.mjs";
+export { isSafeWebUrl };
 
 /** Budget and length limits for metadata parsing. */
 export const METADATA_LIMITS = Object.freeze({
@@ -178,52 +180,7 @@ export function canonicalWebUrlKey(urlString, { stripHash = false } = {}) {
   }
 }
 
-const NON_PUBLIC_HOST_SUFFIX = /(?:^|\.)(?:localhost|local|localdomain|internal|home|lan|arpa|invalid|test|onion)$/i;
-
-/**
- * Syntactic safe HTTP(S) URL validation.
- *
- * Enforces:
- * - Scheme must be http: or https:
- * - No credentials (username / password)
- * - Rejects IP literals (IPv4 and IPv6) syntactically and non-alphabetic TLDs
- * - Rejects local/reserved hostnames (localhost, .localhost, .local, .localdomain, .internal, .home, .lan, .arpa, .invalid, .test, .onion)
- * - Rejects single-label hostnames without a dot
- * - Bounded length (<= 4096 bytes)
- *
- * NOTE: This is purely syntactic formatting validation for metadata hygiene.
- * It performs NO DNS requests and must NOT be claimed to be an SSRF-safe fetcher.
- */
-export function isSafeWebUrl(urlString) {
-  if (typeof urlString !== "string" || !urlString) return false;
-  if (
-    /[\\\\\u0000-\u001f\u007f]/.test(urlString) ||
-    urlString.trim() !== urlString
-  )
-    return false;
-  if (Buffer.byteLength(urlString) > METADATA_LIMITS.MAX_URL_LENGTH)
-    return false;
-  let parsed;
-  try {
-    parsed = new URL(urlString);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-  if (parsed.username || parsed.password) return false;
-  const hostname = parsed.hostname.toLowerCase();
-  if (!hostname || hostname.startsWith("[") || !hostname.includes("."))
-    return false;
-  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(hostname) || /^\d+$/.test(hostname))
-    return false;
-  if (NON_PUBLIC_HOST_SUFFIX.test(hostname)) return false;
-  const labels = hostname.split(".");
-  if (!/[a-z]/i.test(labels[labels.length - 1] || "")) return false;
-  return labels.every(
-    (label) =>
-      label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label),
-  );
-}
+/** Safe web URL validation SSOT lives in src/image-url.mjs and is re-exported above. */
 
 /** Schema definition for known ROBINCitation fields. */
 const CITATION_FIELD_SCHEMA = Object.freeze({

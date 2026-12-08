@@ -1,4 +1,5 @@
 import zlib from 'node:zlib';
+import { NATIVE_ATTACHMENT_EXTENSIONS, attachmentKindForMime } from '../native-wire/robin-current.mjs';
 import { parseRemoteImageUrl } from './image-url.mjs';
 import { protocolError } from './tool-protocol.mjs';
 
@@ -7,6 +8,23 @@ export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_TOTAL_IMAGE_BYTES = 256 * 1024 * 1024;
 export const MAX_IMAGE_URL_BYTES = Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 1024;
 export const MAX_TOTAL_IMAGE_URL_BYTES = Math.ceil(MAX_TOTAL_IMAGE_BYTES / 3) * 4 + MAX_IMAGES * 1024;
+export const AUDIO_FORMAT_MIMES = Object.freeze({
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  opus: 'audio/ogg',
+  flac: 'audio/flac',
+  webm: 'audio/webm',
+});
+export const VIDEO_MIME_ALIASES = Object.freeze({
+  'video/mp4': 'video/mp4',
+  'video/webm': 'video/webm',
+  'video/quicktime': 'video/quicktime',
+  'video/mov': 'video/quicktime',
+  'video/mpeg': 'video/mpeg',
+});
 const MAX_PIXELS = 40_000_000;
 const fail = (code, status = 400) => { throw protocolError(code, status); };
 const pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -116,15 +134,131 @@ function dimensions(bytes, mimeType) {
   }
   fail('UNSUPPORTED_IMAGE_FORMAT');
 }
+const QUICKTIME_ATOMS = new Set(['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip', 'pnot']);
+// Lightweight, bounded binary container/magic-byte verification for audio and video.
+// Never decompresses, transcodes, or executes caller media.
+export function validateMediaContainer(bytes, mimeType) {
+  if (!Buffer.isBuffer(bytes) || !bytes.length) fail('INVALID_MEDIA_BYTES');
+  if (mimeType === 'audio/wav') {
+    if (bytes.length < 44 || bytes.toString('latin1', 0, 4) !== 'RIFF' || bytes.toString('latin1', 8, 12) !== 'WAVE') fail('INVALID_MEDIA_BYTES');
+    if (bytes.readUInt32LE(4) < 36) fail('INVALID_MEDIA_BYTES');
+    let offset = 12, chunks = 0, hasFmt = false, hasData = false;
+    while (offset + 8 <= bytes.length && ++chunks <= 256) {
+      const id = bytes.toString('latin1', offset, offset + 4);
+      const size = bytes.readUInt32LE(offset + 4);
+      const next = offset + 8 + size + (size & 1);
+      if (offset + 8 + size > bytes.length || next <= offset) break;
+      if (id === 'fmt ' && size >= 16) hasFmt = true;
+      else if (id === 'data' && size > 0) hasData = true;
+      if (hasFmt && hasData) return;
+      offset = next;
+    }
+    fail('INVALID_MEDIA_BYTES');
+  }
+  if (mimeType === 'audio/flac') {
+    if (bytes.length < 42 || bytes.toString('latin1', 0, 4) !== 'fLaC') fail('INVALID_MEDIA_BYTES');
+    const blockType = bytes[4] & 0x7f;
+    const blockLen = (bytes[5] << 16) | (bytes[6] << 8) | bytes[7];
+    if (blockType !== 0 || blockLen !== 34) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  if (mimeType === 'audio/ogg') {
+    if (bytes.length < 27 || bytes.toString('latin1', 0, 4) !== 'OggS' || bytes[4] !== 0 || 27 + bytes[26] > bytes.length) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  if (mimeType === 'audio/webm' || mimeType === 'video/webm') {
+    if (bytes.length < 16 || bytes[0] !== 0x1a || bytes[1] !== 0x45 || bytes[2] !== 0xdf || bytes[3] !== 0xa3) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  if (mimeType === 'audio/mp4' || mimeType === 'video/mp4') {
+    if (bytes.length < 16 || bytes.toString('latin1', 4, 8) !== 'ftyp') fail('INVALID_MEDIA_BYTES');
+    const boxSize = bytes.readUInt32BE(0);
+    let brandOffset = 8;
+    if (boxSize === 1) {
+      if (bytes.length < 24) fail('INVALID_MEDIA_BYTES');
+      const largeSize = bytes.readBigUInt64BE(8);
+      if (largeSize < 24n || largeSize > BigInt(bytes.length)) fail('INVALID_MEDIA_BYTES');
+      brandOffset = 16;
+    } else if (boxSize < 16 || boxSize > bytes.length) {
+      fail('INVALID_MEDIA_BYTES');
+    }
+    if (mimeType === 'video/mp4') {
+      const majorBrand = bytes.toString('latin1', brandOffset, brandOffset + 4);
+      if (majorBrand === 'M4A ' || majorBrand === 'M4B ' || majorBrand === 'M4P ') fail('INVALID_MEDIA_BYTES');
+    }
+    return;
+  }
+  if (mimeType === 'video/quicktime') {
+    if (bytes.length < 12) fail('INVALID_MEDIA_BYTES');
+    const atom = bytes.toString('latin1', 4, 8);
+    if (!QUICKTIME_ATOMS.has(atom)) fail('INVALID_MEDIA_BYTES');
+    const boxSize = bytes.readUInt32BE(0);
+    if (boxSize === 1) {
+      if (bytes.length < 16) fail('INVALID_MEDIA_BYTES');
+      const largeSize = bytes.readBigUInt64BE(8);
+      if (largeSize < 16n || largeSize > BigInt(bytes.length)) fail('INVALID_MEDIA_BYTES');
+    } else if (boxSize !== 0 && (boxSize < 8 || boxSize > bytes.length)) {
+      fail('INVALID_MEDIA_BYTES');
+    }
+    return;
+  }
+  if (mimeType === 'audio/mpeg') {
+    if (bytes.length < 4) fail('INVALID_MEDIA_BYTES');
+    const hasMpegSync = (off) => off + 3 <= bytes.length &&
+      bytes[off] === 0xff && (bytes[off + 1] & 0xe0) === 0xe0 &&
+      (bytes[off + 1] & 0x18) !== 0x08 && (bytes[off + 1] & 0x06) !== 0x00 &&
+      (bytes[off + 2] & 0xf0) !== 0xf0 && (bytes[off + 2] & 0x0c) !== 0x0c;
+    if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+      if (bytes.length < 10 || bytes[3] > 4 || bytes[4] === 0xff || bytes[5] === 0xff || (bytes[6] | bytes[7] | bytes[8] | bytes[9]) & 0x80) fail('INVALID_MEDIA_BYTES');
+      const tagSize = (bytes[6] << 21) | (bytes[7] << 14) | (bytes[8] << 7) | bytes[9];
+      let off = 10 + tagSize + ((bytes[5] & 0x10) ? 10 : 0);
+      if (off + 3 > bytes.length) fail('INVALID_MEDIA_BYTES');
+      const limit = Math.min(bytes.length - 3, off + 4096);
+      while (off < limit && bytes[off] === 0) off++;
+      if (!hasMpegSync(off)) fail('INVALID_MEDIA_BYTES');
+      return;
+    }
+    if (!hasMpegSync(0)) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  if (mimeType === 'audio/aac') {
+    if (bytes.length < 7) fail('INVALID_MEDIA_BYTES');
+    const isAdts = bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0 && ((bytes[2] >> 2) & 0x0f) < 13;
+    const isAdif = bytes.toString('latin1', 0, 4) === 'ADIF';
+    if (!isAdts && !isAdif) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  if (mimeType === 'video/mpeg') {
+    if (bytes.length < 16) fail('INVALID_MEDIA_BYTES');
+    const isPs = bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && (bytes[3] === 0xba || bytes[3] === 0xb3 || bytes[3] === 0xbb);
+    const isTs = bytes.length >= 192 && bytes[0] === 0x47 && bytes[188] === 0x47;
+    if (!isPs && !isTs) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  fail('UNSUPPORTED_MEDIA_FORMAT');
+}
+function decodeStrictBase64(b64, invalidCode, tooLargeCode) {
+  if (typeof b64 !== 'string' || !b64.length) fail(invalidCode);
+  if (Buffer.byteLength(b64) > MAX_IMAGE_URL_BYTES) fail(tooLargeCode, 413);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || !hasCanonicalBase64Tail(b64)) fail(invalidCode);
+  const pad = b64.charCodeAt(b64.length - 1) === 61 ? (b64.charCodeAt(b64.length - 2) === 61 ? 2 : 1) : 0;
+  const expectedBytes = (b64.length / 4) * 3 - pad;
+  if (!expectedBytes || expectedBytes > MAX_IMAGE_BYTES) fail(expectedBytes > MAX_IMAGE_BYTES ? tooLargeCode : invalidCode, expectedBytes > MAX_IMAGE_BYTES ? 413 : 400);
+  const data = Buffer.from(b64, 'base64');
+  if (data.length !== expectedBytes) fail(invalidCode);
+  return data;
+}
 const validatedImageCaches = new WeakMap();
 
-function lookupValidatedCache(cacheHandle, url) {
+function lookupValidatedCache(cacheHandle, url, expectedKind = 'image') {
   if (typeof url !== 'string' || !url.startsWith('data:')) return null;
   const store = cacheHandle && typeof cacheHandle === 'object' ? validatedImageCaches.get(cacheHandle) : undefined;
   if (!store) return null;
   const rec = store.get(url);
   if (!rec) return null;
-  if (rec.url === url) return { mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
+  const recKind = rec.kind ?? 'image';
+  if (recKind !== expectedKind) return null;
+  if (rec.url === url) return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
   const comma = rec.url.indexOf(',');
   if (
     comma > 0 &&
@@ -133,7 +267,7 @@ function lookupValidatedCache(cacheHandle, url) {
     url.slice(0, comma).toLowerCase() === rec.url.slice(0, comma) &&
     url.slice(comma) === rec.url.slice(comma)
   ) {
-    return { mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
+    return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
   }
   return null;
 }
@@ -204,7 +338,72 @@ export function decodeImageBytes(data, mimeType) {
   if (data.length > MAX_IMAGE_BYTES) fail('IMAGE_TOO_LARGE', 413);
   const [width, height] = dimensions(data, mimeType);
   if (!width || !height || width > 32768 || height > 32768 || width * height > MAX_PIXELS) fail('IMAGE_DIMENSIONS_TOO_LARGE', 413);
-  return { mimeType, data, width, height };
+  return { kind: 'image', mimeType, data, width, height };
+}
+export function decodeMediaBytes(data, mimeType) {
+  if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_MEDIA_BYTES');
+  if (data.length > MAX_IMAGE_BYTES) fail('MEDIA_TOO_LARGE', 413);
+  const kind = attachmentKindForMime(mimeType);
+  if (kind !== 'audio' && kind !== 'video') fail('UNSUPPORTED_MEDIA_FORMAT');
+  validateMediaContainer(data, mimeType);
+  return { kind, mimeType, data };
+}
+export function decodeAudioInput(inputAudio, decodedCache) {
+  if (!inputAudio || typeof inputAudio !== 'object' || Array.isArray(inputAudio)) fail('INVALID_AUDIO_DATA');
+  const rawFormat = typeof inputAudio.format === 'string' && inputAudio.format === inputAudio.format.trim() ? inputAudio.format.toLowerCase() : '';
+  const mimeType = Object.hasOwn(AUDIO_FORMAT_MIMES, rawFormat) ? AUDIO_FORMAT_MIMES[rawFormat] : null;
+  if (!mimeType) fail('UNSUPPORTED_AUDIO_FORMAT');
+  const b64 = inputAudio.data;
+  if (typeof b64 !== 'string' || !b64.length || b64.startsWith('data:')) fail('INVALID_AUDIO_DATA');
+  const cacheKey = `data:${mimeType};base64,${b64}`;
+  const cached = lookupValidatedCache(decodedCache, cacheKey, 'audio');
+  if (cached && cached.mimeType === mimeType) {
+    return { kind: 'audio', mimeType, format: rawFormat, data: cached.data, base64: b64 };
+  }
+  const bytes = decodeStrictBase64(b64, 'INVALID_AUDIO_DATA', 'MEDIA_TOO_LARGE');
+  const decoded = decodeMediaBytes(bytes, mimeType);
+  const store = decodedCache && typeof decodedCache === 'object' ? validatedImageCaches.get(decodedCache) : undefined;
+  if (store) {
+    const record = Object.freeze({ kind: 'audio', mimeType: decoded.mimeType, data: decoded.data, url: cacheKey });
+    store.set(cacheKey, record);
+  }
+  return { kind: 'audio', mimeType: decoded.mimeType, format: rawFormat, data: decoded.data, base64: b64 };
+}
+export function normalizeAudioInput(inputAudio, decodedCache) {
+  const decoded = decodeAudioInput(inputAudio, decodedCache);
+  return { data: decoded.base64, format: decoded.format };
+}
+export function decodeVideoDataUrl(url, decodedCache) {
+  if (typeof url !== 'string') fail('INVALID_VIDEO_URL');
+  if (!url.startsWith('data:')) fail('UNSUPPORTED_VIDEO_URL');
+  if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('MEDIA_TOO_LARGE', 413);
+  const cached = lookupValidatedCache(decodedCache, url, 'video');
+  if (cached) {
+    return { kind: 'video', mimeType: cached.mimeType, data: cached.data, url: cached.url };
+  }
+  const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(url);
+  if (!match) fail('INVALID_VIDEO_DATA_URL');
+  const rawMime = match[1].toLowerCase();
+  const mimeType = Object.hasOwn(VIDEO_MIME_ALIASES, rawMime) ? VIDEO_MIME_ALIASES[rawMime] : null;
+  if (!mimeType) fail('UNSUPPORTED_VIDEO_FORMAT');
+  const b64 = match[2];
+  const canonicalUrl = `data:${mimeType};base64,${b64}`;
+  const canonicalCached = canonicalUrl !== url ? lookupValidatedCache(decodedCache, canonicalUrl, 'video') : null;
+  if (canonicalCached) {
+    return { kind: 'video', mimeType: canonicalCached.mimeType, data: canonicalCached.data, url: canonicalCached.url };
+  }
+  const bytes = decodeStrictBase64(b64, 'INVALID_VIDEO_DATA_URL', 'MEDIA_TOO_LARGE');
+  const decoded = decodeMediaBytes(bytes, mimeType);
+  const store = decodedCache && typeof decodedCache === 'object' ? validatedImageCaches.get(decodedCache) : undefined;
+  if (store) {
+    const record = Object.freeze({ kind: 'video', mimeType: decoded.mimeType, data: decoded.data, url: canonicalUrl });
+    if (url.length === canonicalUrl.length) store.set(url, record);
+    store.set(canonicalUrl, record);
+  }
+  return { kind: 'video', mimeType: decoded.mimeType, data: decoded.data, url: canonicalUrl };
+}
+export function normalizeVideoUrl(url, decodedCache) {
+  return decodeVideoDataUrl(url, decodedCache).url;
 }
 export function normalizeImageUrl(url, detail, decodedCache) {
   if (detail !== undefined && detail !== 'auto') fail('UNSUPPORTED_IMAGE_DETAIL');
@@ -240,15 +439,26 @@ export function collectImageInputs(messages, resolvedImages, decodedCache, maxIm
     if (!Array.isArray(message.content)) return message;
     const content = message.content.map(part => {
       if (part.type === 'text') return part.text;
-      if (message.role !== 'user' || part.type !== 'image_url') fail('UNSUPPORTED_IMAGE_ROLE');
+      if (part.type !== 'image_url' && part.type !== 'input_audio' && part.type !== 'video_url') fail('UNSUPPORTED_CONTENT_TYPE');
+      if (message.role !== 'user') fail(part.type === 'image_url' ? 'UNSUPPORTED_IMAGE_ROLE' : 'UNSUPPORTED_MEDIA_ROLE');
       if (images.length >= limit) fail('IMAGE_COUNT_EXCEEDED', 413);
-      const url = part.image_url?.url;
-      const decoded = resolvedImages ? resolvedImages[images.length] : /^https?:/i.test(url) ? { url: parseRemoteImageUrl(url).href } : (lookupValidatedCache(decodedCache, url) ?? decodeImageDataUrl(url));
+      let decoded;
+      if (resolvedImages) {
+        decoded = resolvedImages[images.length];
+      } else if (part.type === 'image_url') {
+        const url = part.image_url?.url;
+        decoded = /^https?:/i.test(url) ? { kind: 'image', url: parseRemoteImageUrl(url).href } : (lookupValidatedCache(decodedCache, url) ?? decodeImageDataUrl(url));
+      } else if (part.type === 'input_audio') {
+        decoded = decodeAudioInput(part.input_audio, decodedCache);
+      } else {
+        decoded = decodeVideoDataUrl(part.video_url?.url, decodedCache);
+      }
       const { data, mimeType, width, height } = decoded;
+      const kind = decoded.kind ?? attachmentKindForMime(mimeType) ?? 'image';
       if ((total += (data?.length ?? 0)) > MAX_TOTAL_IMAGE_BYTES) fail('IMAGES_TOO_LARGE', 413);
-      images.push(data ? { data, mimeType, width, height } : decoded);
-      const extension = mimeType === 'image/jpeg' ? 'jpg' : mimeType?.slice(6) ?? 'image';
-      return `\n[Attached user image ${images.length}: image-${images.length}.${extension}]\n`;
+      images.push(data ? { kind, data, mimeType, ...(width !== undefined ? { width, height } : {}) } : { kind, ...decoded });
+      const extension = (typeof mimeType === 'string' && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType)) ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] : kind;
+      return `\n[Attached user ${kind} ${images.length}: ${kind}-${images.length}.${extension}]\n`;
     }).join('');
     return { ...message, content };
   });

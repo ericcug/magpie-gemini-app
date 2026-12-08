@@ -345,6 +345,53 @@ describe('sanitizeChatRequest & cloakChatBody', () => {
     ).not.toThrow();
   });
 
+  test('passes inline audio and video attachments to the core contract', () => {
+    const wav = Buffer.alloc(46);
+    wav.write('RIFF', 0, 'latin1');
+    wav.writeUInt32LE(38, 4);
+    wav.write('WAVE', 8, 'latin1');
+    wav.write('fmt ', 12, 'latin1');
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8000, 24);
+    wav.writeUInt32LE(16000, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write('data', 36, 'latin1');
+    wav.writeUInt32LE(2, 40);
+    const webm = Buffer.alloc(16);
+    webm.set([0x1a, 0x45, 0xdf, 0xa3], 0);
+
+    const { body } = _internal.sanitizeChatRequest({
+      model: 'gemini-hydrogen',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Describe these attachments' },
+            {
+              type: 'input_audio',
+              input_audio: { data: wav.toString('base64'), format: 'wav' },
+            },
+            {
+              type: 'video_url',
+              video_url: {
+                url: `data:video/webm;base64,${webm.toString('base64')}`,
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const normalized = normalizeChatRequest(body, { allowAutoModel: true });
+    expect(normalized.messages[0].content.map((part) => part.type)).toEqual([
+      'text',
+      'input_audio',
+      'video_url',
+    ]);
+  });
+
   test('respects a configurable image count limit', () => {
     const { body } = _internal.sanitizeChatRequest(
       {

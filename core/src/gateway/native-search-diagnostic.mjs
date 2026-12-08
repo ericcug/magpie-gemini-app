@@ -1,8 +1,11 @@
+import crypto from "node:crypto";
 import { TextDecoder } from "node:util";
 import { parse } from "../../native-wire/protobuf.mjs";
 import { NativeDirectProvider } from "../native-provider.mjs";
-import { MODEL_MODES, isNativeSearchModeAllowed } from "../openai-contract.mjs";
+import { MODEL_MODES, isNativeSearchModeAllowed, buildCanonicalPrompt } from "../openai-contract.mjs";
+import { protocolError } from "../tool-protocol.mjs";
 import { decodeNativeSearchMetadata } from "./native-search-metadata.mjs";
+import { mapNativeSearchAnnotations, extractNativeSearchSources } from "./native-search-citations.mjs";
 import { deleteNativeConversation, isValidConversationId } from "./native-conversation-cleanup.mjs";
 
 const MAX_FRAMES = 4096;
@@ -397,4 +400,92 @@ export async function runNativeSearchDiagnostic({
     }
   }
   return report;
+}
+
+export async function runNativeToolTurn({ provider, accountId, body, onDelta, context }) {
+  const timeoutMs = context.timeoutMs ?? provider.timeoutMs;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) throw protocolError("INVALID_TIMEOUT", 400);
+  const isYoutube = body.native_youtube === true;
+  const { messages } = buildCanonicalPrompt(body);
+  const report = await runNativeSearchDiagnostic({
+    getAccessToken: () => provider.authManager.getValidAccessToken(accountId),
+    openTurn: provider.openTurn,
+    query: messages[0].content,
+    model: body.model,
+    thinkingLevel: body.thinking_level,
+    toolMode: isYoutube ? "youtube_tool" : "google",
+    ...(provider.deleteConversation ? { deleteConversation: provider.deleteConversation } : {}),
+    allowNativeTools: true,
+    timeoutMs: Math.min(timeoutMs, 180000),
+    signal: context.signal,
+    ...(context.timing ? { timing: context.timing } : {}),
+  });
+  if (!report.ok) {
+    const status =
+      Number.isInteger(report.errorStatus) && report.errorStatus >= 400 && report.errorStatus <= 599
+        ? report.errorStatus
+        : ["NATIVE_RATE_LIMITED", "NATIVE_QUOTA_EXHAUSTED"].includes(report.errorCode) ? 429
+        : ["NATIVE_CREDENTIAL_REQUIRED", "NATIVE_UPSTREAM_UNAVAILABLE"].includes(report.errorCode) ? 503
+        : report.errorCode === "NATIVE_TURN_TIMEOUT" ? 504
+        : report.errorCode === "NATIVE_TURN_ABORTED" ? 499
+        : report.errorCode === "ACCOUNT_LOGIN_REQUIRED" ? 401
+        : report.errorCode === "NATIVE_PERMISSION_OR_AUTH" ? 403 : 502;
+    const error = protocolError(report.errorCode, status);
+    if (report.nativeEvidence) error.nativeEvidence = report.nativeEvidence;
+    throw error;
+  }
+  if (report.otherToolStatusCount) throw protocolError("UNSUPPORTED_NATIVE_TOOL_REPORT", 502);
+  if (isYoutube) {
+    if (!report.youtubeToolReported) throw protocolError("NATIVE_YOUTUBE_NOT_OBSERVED", 502);
+  } else if (!report.googleToolReported) {
+    throw protocolError("NATIVE_SEARCH_NOT_OBSERVED", 502);
+  }
+  const annotations = isYoutube ? [] : mapNativeSearchAnnotations(report.answer, report);
+  const sources = isYoutube ? [] : extractNativeSearchSources(report);
+  const result = {
+    id: "chatcmpl-" + crypto.randomBytes(16).toString("hex"),
+    created: Math.floor(Date.now() / 1000),
+    model: body.model,
+    resolvedModeCategory: report.resolvedModeCategory,
+    ...(report[INTERNAL_ATTRIBUTION] !== undefined ? { attribution: report[INTERNAL_ATTRIBUTION] } : {}),
+    content: report.answer,
+    calls: [],
+    ...(annotations.length ? { annotations } : {}),
+    thinkingLevel: report.thinkingLevel,
+    requestedThinkingLevel: body.thinking_level,
+    continued: false,
+    ...(isYoutube
+      ? {
+          nativeYoutube: {
+            provider: "gemini",
+            evidence: "upstream_final_tool_invocation",
+            youtubeToolReported: true,
+            youtubeToolStatusCount: report.youtubeToolStatusCount,
+            youtubeFinalInvocationCount: report.youtubeFinalInvocationCount,
+            revisionCount: report.revisionCount,
+            conversationCleanedUp: report.conversationCleanedUp ?? null,
+          },
+        }
+      : {
+          nativeSearch: {
+            provider: "gemini",
+            evidence: "upstream_final_tool_invocation",
+            googleToolReported: true,
+            googleToolStatusCount: report.googleToolStatusCount,
+            googleFinalInvocationCount: report.googleFinalInvocationCount,
+            revisionCount: report.revisionCount,
+            structuredCitationCount: report.citationCount,
+            structuredSourceCount: report.webSourceCount,
+            mappedAnnotationCount: annotations.length,
+            sources,
+            sourceFormat: annotations.length ? "url_citation_annotations" : "answer_text; no_public_web_annotations",
+          },
+        }),
+  };
+  const effort = body.reasoning_effort ?? body.reasoning?.effort;
+  if (effort !== undefined) result.requestedReasoningEffort = effort;
+  result.ignoredTokenParameters = ["max_tokens", "max_completion_tokens"].filter((key) => body[key] !== undefined);
+  if (report.quotaObservation) result.quotaObservation = report.quotaObservation;
+  await onDelta({ content: result.content, response: result });
+  return result;
 }

@@ -60,16 +60,41 @@ export function buildRequestMetadata({ clientType, languageCode, interfaceLangua
 }
 // Query.attachments (field 3) -> Attachment.blob (field 1), name (field 2).
 // Blob fields: ID (1), type (2 = 1), MIME (3), source (4 = 1).
-// Upload completes beforehand; raw image bytes are never inline-encoded here.
+// Upload completes beforehand; raw media bytes are never inline-encoded here.
 export const MAX_NATIVE_IMAGE_ATTACHMENTS = 256;
+export const NATIVE_ATTACHMENT_EXTENSIONS = Object.freeze({
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
+  'audio/mp4': 'm4a',
+  'audio/aac': 'aac',
+  'audio/ogg': 'ogg',
+  'audio/flac': 'flac',
+  'audio/webm': 'webm',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'video/mpeg': 'mpeg',
+});
+export function attachmentKindForMime(mimeType) {
+  if (typeof mimeType !== 'string' || !Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType)) return null;
+  if (mimeType.startsWith('image/')) return 'image';
+  if (mimeType.startsWith('audio/')) return 'audio';
+  if (mimeType.startsWith('video/')) return 'video';
+  return null;
+}
 function imageAttachments(images) {
   if (!Array.isArray(images) || images.length > MAX_NATIVE_IMAGE_ATTACHMENTS) throw new TypeError('Invalid native images');
   return images.map((image, index) => {
-    const extension = image?.mimeType === 'image/png' ? 'png' : image?.mimeType === 'image/jpeg' ? 'jpg' : image?.mimeType === 'image/webp' ? 'webp' : null;
+    const mimeType = image?.mimeType;
+    const extension = typeof mimeType === 'string' && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType) ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] : null;
+    const kind = attachmentKindForMime(mimeType);
     const id = image?.blobId;
-    if (!extension || Object.hasOwn(image, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s|[\x00-\x1f\x7f]/u.test(id) || !id.isWellFormed()) throw new TypeError('Invalid native image');
-    const blob = Buffer.concat([string(1, id), varintField(2, 1), string(3, image.mimeType), varintField(4, 1)]);
-    return message(3, Buffer.concat([message(1, blob), string(2, `image-${index + 1}.${extension}`)]));
+    if (!extension || !kind || Object.hasOwn(image, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s|[\x00-\x1f\x7f]/u.test(id) || !id.isWellFormed()) throw new TypeError('Invalid native image');
+    const blob = Buffer.concat([string(1, id), varintField(2, 1), string(3, mimeType), varintField(4, 1)]);
+    return message(3, Buffer.concat([message(1, blob), string(2, `${kind}-${index + 1}.${extension}`)]));
   });
 }
 

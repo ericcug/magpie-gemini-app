@@ -9,8 +9,8 @@ import { TOOL_LIMITS } from '../native-wire/consumer-tool-codec.mjs';
 import { plainObject, protocolError, parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, validateToolCall, flattenMessages, buildToolInstruction } from './tool-protocol.mjs';
 import { stripSchemaAnnotations } from './prompt-tool-schema.mjs';
 import { normalizeChatResponseFormat, normalizeResponsesText, buildStructuredOutputInstruction } from './gateway/structured-output.mjs';
-import { isSafeWebUrl } from './gateway/native-search-metadata.mjs';
-import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, createValidatedImageCache, normalizeImageUrl, resolveMaxImages, collectImageInputs } from './image-input.mjs';
+import { isSafeWebUrl } from './image-url.mjs';
+import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, createValidatedImageCache, normalizeImageUrl, normalizeAudioInput, normalizeVideoUrl, resolveMaxImages, collectImageInputs } from './image-input.mjs';
 import { RESPONSE_TOOL_IDENTITIES, normalizeResponsesTools, responsesCallFields } from './responses-tool-namespaces.mjs';
 import { toResponsesUsage } from './openai-usage.mjs';
 
@@ -136,8 +136,14 @@ function requestBudget(root, { maxImages = MAX_IMAGES } = {}) {
     if (!plainObject(part)) return;
     if ((responses && part.type === 'input_image') || (!responses && part.type === 'image_url')) {
       if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
-      if (responses) imageSlots.set(part, 'image_url');
-      else if (plainObject(part.image_url)) imageSlots.set(part.image_url, 'url');
+      if (responses) imageSlots.set(part, { key: 'image_url', kind: 'image' });
+      else if (plainObject(part.image_url)) imageSlots.set(part.image_url, { key: 'url', kind: 'image' });
+    } else if (!responses && part.type === 'input_audio') {
+      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
+      if (plainObject(part.input_audio)) imageSlots.set(part.input_audio, { key: 'data', kind: 'media' });
+    } else if (!responses && part.type === 'video_url') {
+      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
+      if (plainObject(part.video_url)) imageSlots.set(part.video_url, { key: 'url', kind: 'media' });
     }
   };
   for (const message of Array.isArray(root.messages) ? root.messages.slice(0, MAX_MESSAGES) : []) {
@@ -160,9 +166,9 @@ function requestBudget(root, { maxImages = MAX_IMAGES } = {}) {
   const visit = (value, depth, slot = null) => {
     if (++nodes > REQUEST_MAX_NODES || depth > 32) fail('REQUEST_TOO_LARGE', 413);
     if (typeof value === 'string') {
-      if (slot === 'image') {
+      if (slot === 'image' || slot === 'media') {
         const len = Buffer.byteLength(value);
-        if (len > MAX_IMAGE_URL_BYTES) fail('IMAGE_TOO_LARGE', 413);
+        if (len > MAX_IMAGE_URL_BYTES) fail(slot === 'media' ? 'MEDIA_TOO_LARGE' : 'IMAGE_TOO_LARGE', 413);
         imageBytes += len;
       } else if (slot === 'stripped') {
         strippedReasoningBytes += Buffer.byteLength(value);
@@ -185,7 +191,8 @@ function requestBudget(root, { maxImages = MAX_IMAGES } = {}) {
         if (entries.length > 4096) fail('REQUEST_TOO_LARGE', 413);
         for (const [key, child] of entries) {
           bytes += Buffer.byteLength(key);
-          const childSlot = imageSlots.get(value) === key ? 'image' : strippedSlots.get(value) === key ? 'stripped' : null;
+          const attachmentSlot = imageSlots.get(value);
+          const childSlot = attachmentSlot?.key === key ? attachmentSlot.kind : strippedSlots.get(value) === key ? 'stripped' : null;
           visit(child, depth + 1, childSlot);
         }
       }
@@ -255,6 +262,18 @@ function content(value, { assistant = false, responses = false, user = false, to
       const detail = responses ? part.detail : part.image_url.detail;
       return { type: 'image_url', image_url: { url: normalizeImageUrl(url, detail, imageCache), detail: 'auto' } };
     }
+    if (!responses && plainObject(part) && part.type === 'input_audio') {
+      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
+      keys(part, ['type', 'input_audio'], prefix);
+      keys(part.input_audio, ['data', 'format'], `${prefix}.input_audio`);
+      return { type: 'input_audio', input_audio: normalizeAudioInput(part.input_audio, imageCache) };
+    }
+    if (!responses && plainObject(part) && part.type === 'video_url') {
+      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
+      keys(part, ['type', 'video_url'], prefix);
+      keys(part.video_url, ['url'], `${prefix}.video_url`);
+      return { type: 'video_url', video_url: { url: normalizeVideoUrl(part.video_url.url, imageCache) } };
+    }
     if (toolOutput) {
       keys(part, ['type', 'text'], prefix);
       if (part.type !== 'input_text') fail('UNSUPPORTED_CONTENT_TYPE');
@@ -270,7 +289,7 @@ function content(value, { assistant = false, responses = false, user = false, to
     if (part.logprobs !== undefined && part.logprobs !== null && (!Array.isArray(part.logprobs) || part.logprobs.length)) fail('UNSUPPORTED_PARAMETER', 400, `${prefix}.logprobs`);
     return { type: 'text', text: text(part.text) };
   });
-  return parts.some(part => part.type === 'image_url') ? parts : parts.map(part => part.text).join('');
+  return parts.some(part => part.type === 'image_url' || part.type === 'input_audio' || part.type === 'video_url') ? parts : parts.map(part => part.text).join('');
 }
 function settings(body, { allowAutoModel = false } = {}) {
   const model = body.model === undefined ? 'gemini-neon' : body.model;
@@ -543,7 +562,7 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
   }
   const built = buildCanonicalPrompt(body, undefined, imageCache, policy, imageLimit); // Validate budgets BEFORE any account reservation.
   body[CANONICAL_PROMPT_CHARS] = built.messages.reduce((sum, m) => sum + (typeof m?.content === 'string' ? m.content.length : 0), 0);
-  body[CANONICAL_IMAGE_COUNT] = built.images.length;
+  body[CANONICAL_IMAGE_COUNT] = built.images.filter(item => !item.kind || item.kind === 'image').length;
   Object.defineProperty(body, CANONICAL_BUILT, {
     value: Object.freeze({
       messages: built.messages,
