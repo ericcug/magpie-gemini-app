@@ -12,3 +12,6 @@ export function quotaDowngradeCode(reason) {
 export function isExplicitQuotaFailure(error) {
   return error?.status === 429 && ['NATIVE_QUOTA_EXHAUSTED', 'NATIVE_QUOTA_INSUFFICIENT'].includes(error.code);
 }
+export function isTransientQuotaDowngrade(error) {
+  return error?.status === 429 && error?.code === 'NATIVE_QUOTA_INSUFFICIENT';
+}

@@ -6,3 +6,5 @@ export const NATIVE_RESPONSE_LIMITS = Object.freeze({
   queuedBytes: 8 * 1024 * 1024,
   wireBytes: 256 * 1024 * 1024,
 });
+export const MAX_CONTINUATION_BYTES = 4096;
+export const MAX_CONVERSATION_ID_LENGTH = 256;

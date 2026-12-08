@@ -1,21 +1,53 @@
+import zlib from 'node:zlib';
 import { parseRemoteImageUrl } from './image-url.mjs';
 import { protocolError } from './tool-protocol.mjs';
 
-export const MAX_IMAGES = 4;
-export const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
-export const MAX_TOTAL_IMAGE_BYTES = 2 * 1024 * 1024;
-export const MAX_IMAGE_URL_BYTES = Math.ceil(MAX_TOTAL_IMAGE_BYTES / 3) * 4 + 1024;
+export const MAX_IMAGES = 256;
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_TOTAL_IMAGE_BYTES = 256 * 1024 * 1024;
+export const MAX_IMAGE_URL_BYTES = Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 1024;
+export const MAX_TOTAL_IMAGE_URL_BYTES = Math.ceil(MAX_TOTAL_IMAGE_BYTES / 3) * 4 + MAX_IMAGES * 1024;
 const MAX_PIXELS = 40_000_000;
 const fail = (code, status = 400) => { throw protocolError(code, status); };
 const pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
-  for (let i = 0; i < 8; i++) value = value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1;
-  return value >>> 0;
-});
-function crc32(bytes) {
+let crcTable = null;
+export function jsCrc32(bytes) {
+  if (!crcTable) {
+    crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
+      for (let i = 0; i < 8; i++) value = value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1;
+      return value >>> 0;
+    });
+  }
   let value = 0xffffffff;
   for (const byte of bytes) value = crcTable[(value ^ byte) & 255] ^ (value >>> 8);
   return (value ^ 0xffffffff) >>> 0;
+}
+// Node 22 added zlib.crc32() in 22.2.0 while package.json supports >=22.0.0;
+// feature-detect once and keep the standard JS implementation as fallback.
+export function createCrc32(zlibModule = zlib) {
+  return typeof zlibModule?.crc32 === 'function'
+    ? bytes => zlibModule.crc32(bytes) >>> 0
+    : jsCrc32;
+}
+const crc32 = createCrc32();
+function base64Sextet(code) {
+  if (code >= 65 && code <= 90) return code - 65;       // A-Z
+  if (code >= 97 && code <= 122) return code - 71;      // a-z
+  if (code >= 48 && code <= 57) return code + 4;        // 0-9
+  if (code === 43) return 62;                           // +
+  if (code === 47) return 63;                           // /
+  return -1;
+}
+export function hasCanonicalBase64Tail(b64) {
+  const len = b64.length;
+  if (!len || (len & 3)) return false;
+  if (b64.charCodeAt(len - 1) !== 61) return true;
+  if (b64.charCodeAt(len - 2) === 61) {
+    const sextet = base64Sextet(b64.charCodeAt(len - 3));
+    return sextet >= 0 && (sextet & 0x0f) === 0;
+  }
+  const sextet = base64Sextet(b64.charCodeAt(len - 2));
+  return sextet >= 0 && (sextet & 0x03) === 0;
 }
 // Structural checks only: the gateway never decompresses or renders caller images.
 function dimensions(bytes, mimeType) {
@@ -84,16 +116,88 @@ function dimensions(bytes, mimeType) {
   }
   fail('UNSUPPORTED_IMAGE_FORMAT');
 }
+const validatedImageCaches = new WeakMap();
+
+function lookupValidatedCache(cacheHandle, url) {
+  if (typeof url !== 'string' || !url.startsWith('data:')) return null;
+  const store = cacheHandle && typeof cacheHandle === 'object' ? validatedImageCaches.get(cacheHandle) : undefined;
+  if (!store) return null;
+  const rec = store.get(url);
+  if (!rec) return null;
+  if (rec.url === url) return { mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
+  const comma = rec.url.indexOf(',');
+  if (
+    comma > 0 &&
+    url.length === rec.url.length &&
+    url.indexOf(',') === comma &&
+    url.slice(0, comma).toLowerCase() === rec.url.slice(0, comma) &&
+    url.slice(comma) === rec.url.slice(comma)
+  ) {
+    return { mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
+  }
+  return null;
+}
+
+/**
+ * Unforgeable, request-scoped in-process cache of validated image bytes.
+ * Validated Buffers stay private inside this module so callers cannot mutate
+ * bytes or metadata after validation. Never cross an HTTP trust boundary.
+ */
+export function createValidatedImageCache() {
+  const store = new Map();
+  const handle = Object.freeze({
+    get size() { return store.size; },
+    decodeDataUrl(url) {
+      const existing = lookupValidatedCache(handle, url);
+      if (existing) {
+        return { mimeType: existing.mimeType, width: existing.width, height: existing.height, url: existing.url };
+      }
+      const decoded = decodeImageDataUrl(url);
+      const record = Object.freeze({
+        mimeType: decoded.mimeType,
+        data: decoded.data,
+        width: decoded.width,
+        height: decoded.height,
+        url: decoded.url,
+      });
+      store.set(url, record);
+      store.set(record.url, record);
+      return { mimeType: record.mimeType, width: record.width, height: record.height, url: record.url };
+    },
+    encodeBytes(data, mimeType) {
+      if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_IMAGE_BYTES');
+      // Copy caller Buffer before validating so later caller mutations cannot alter stored bytes.
+      const ownBytes = Buffer.from(data);
+      const decoded = decodeImageBytes(ownBytes, mimeType);
+      const url = `data:${decoded.mimeType};base64,${ownBytes.toString('base64')}`;
+      if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('IMAGE_TOO_LARGE', 413);
+      const record = Object.freeze({
+        mimeType: decoded.mimeType,
+        data: ownBytes,
+        width: decoded.width,
+        height: decoded.height,
+        url,
+      });
+      store.set(url, record);
+      return { mimeType: record.mimeType, width: record.width, height: record.height, url };
+    },
+  });
+  validatedImageCaches.set(handle, store);
+  return handle;
+}
+
 /** Inline decoder only; remote downloads separately reuse decodeImageBytes. */
 export function decodeImageDataUrl(url) {
   if (typeof url !== 'string') fail('INVALID_IMAGE_URL');
   if (!url.startsWith('data:')) fail('UNSUPPORTED_IMAGE_URL');
   if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('IMAGE_TOO_LARGE', 413);
   const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]*={0,2})$/i.exec(url);
-  if (!match || !match[2].length || match[2].length % 4) fail('INVALID_IMAGE_DATA_URL');
-  const mimeType = match[1].toLowerCase(), data = Buffer.from(match[2], 'base64');
-  if (!data.length || data.toString('base64') !== match[2]) fail('INVALID_IMAGE_DATA_URL');
-  return { ...decodeImageBytes(data, mimeType), url: `data:${mimeType};base64,${match[2]}` };
+  if (!match || !hasCanonicalBase64Tail(match[2])) fail('INVALID_IMAGE_DATA_URL');
+  const b64 = match[2];
+  const pad = b64.charCodeAt(b64.length - 1) === 61 ? (b64.charCodeAt(b64.length - 2) === 61 ? 2 : 1) : 0;
+  const mimeType = match[1].toLowerCase(), data = Buffer.from(b64, 'base64');
+  if (!data.length || data.length !== (b64.length / 4) * 3 - pad) fail('INVALID_IMAGE_DATA_URL');
+  return { ...decodeImageBytes(data, mimeType), url: `data:${mimeType};base64,${b64}` };
 }
 export function decodeImageBytes(data, mimeType) {
   if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_IMAGE_BYTES');
@@ -102,21 +206,44 @@ export function decodeImageBytes(data, mimeType) {
   if (!width || !height || width > 32768 || height > 32768 || width * height > MAX_PIXELS) fail('IMAGE_DIMENSIONS_TOO_LARGE', 413);
   return { mimeType, data, width, height };
 }
-export function normalizeImageUrl(url, detail) {
+export function normalizeImageUrl(url, detail, decodedCache) {
   if (detail !== undefined && detail !== 'auto') fail('UNSUPPORTED_IMAGE_DETAIL');
   if (typeof url === 'string' && /^https?:/i.test(url)) return parseRemoteImageUrl(url).href;
-  return decodeImageDataUrl(url).url;
+  const cached = lookupValidatedCache(decodedCache, url);
+  if (cached) return cached.url;
+  const store = decodedCache && typeof decodedCache === 'object' ? validatedImageCaches.get(decodedCache) : undefined;
+  const decoded = decodeImageDataUrl(url);
+  if (store) {
+    const record = Object.freeze({
+      mimeType: decoded.mimeType,
+      data: decoded.data,
+      width: decoded.width,
+      height: decoded.height,
+      url: decoded.url,
+    });
+    store.set(url, record);
+    store.set(record.url, record);
+  }
+  return decoded.url;
 }
-export function collectImageInputs(messages, resolvedImages) {
+export function resolveMaxImages(maxImages) {
+  if (maxImages === undefined || maxImages === null || maxImages === 0) return MAX_IMAGES;
+  if (!Number.isSafeInteger(maxImages) || maxImages < 1 || maxImages > MAX_IMAGES) {
+    throw new RangeError(`Invalid maxImages: expected integer 0..${MAX_IMAGES}`);
+  }
+  return maxImages;
+}
+export function collectImageInputs(messages, resolvedImages, decodedCache, maxImages = MAX_IMAGES) {
+  const limit = resolveMaxImages(maxImages);
   let total = 0;
   const images = [], transcript = messages.map(message => {
     if (!Array.isArray(message.content)) return message;
     const content = message.content.map(part => {
       if (part.type === 'text') return part.text;
       if (message.role !== 'user' || part.type !== 'image_url') fail('UNSUPPORTED_IMAGE_ROLE');
-      if (images.length >= MAX_IMAGES) fail('IMAGE_COUNT_EXCEEDED', 413);
+      if (images.length >= limit) fail('IMAGE_COUNT_EXCEEDED', 413);
       const url = part.image_url?.url;
-      const decoded = resolvedImages ? resolvedImages[images.length] : /^https?:/i.test(url) ? { url: parseRemoteImageUrl(url).href } : decodeImageDataUrl(url);
+      const decoded = resolvedImages ? resolvedImages[images.length] : /^https?:/i.test(url) ? { url: parseRemoteImageUrl(url).href } : (lookupValidatedCache(decodedCache, url) ?? decodeImageDataUrl(url));
       const { data, mimeType, width, height } = decoded;
       if ((total += (data?.length ?? 0)) > MAX_TOTAL_IMAGE_BYTES) fail('IMAGES_TOO_LARGE', 413);
       images.push(data ? { data, mimeType, width, height } : decoded);

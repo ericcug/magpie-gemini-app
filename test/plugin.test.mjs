@@ -116,6 +116,13 @@ function buildUsagePayload({ tier = 2, rows = [] } = {}) {
   ]);
 }
 
+function buildSubscriptionPayload({ tier = 2, isForced = null } = {}) {
+  return Buffer.concat([
+    ...(tier !== null ? [v(21, tier)] : []),
+    ...(isForced !== null ? [v(29, isForced ? 1 : 0)] : []),
+  ]);
+}
+
 describe('Entry export hygiene & hooks', () => {
   test('exports only default { id, server } and _internal object (no bare helper functions)', () => {
     expect(pluginDefault.id).toBe('opencode-gemini-app-auth');
@@ -143,20 +150,31 @@ describe('Entry export hygiene & hooks', () => {
     expect(cfg.provider['gemini-app'].npm).toBe('@ai-sdk/openai-compatible');
     expect(Object.keys(cfg.provider['gemini-app'].models)).toEqual([
       'gemini-neon',
+      'gemini-carbon',
       'gemini-hydrogen',
       'gemini-flash-lite',
       'gemini-auto',
     ]);
 
     const unauthModels = await hooks.provider.models(cfg.provider['gemini-app'], {});
-    expect(Object.keys(unauthModels)).toHaveLength(4);
+    expect(Object.keys(unauthModels)).toHaveLength(5);
     expect(unauthModels['gemini-neon'].api.npm).toBe('@ai-sdk/openai-compatible');
     expect(unauthModels['gemini-neon'].limit.context).toBe(512000);
 
     const proModels = await hooks.provider.models(cfg.provider['gemini-app'], {
       auth: { type: 'oauth', access: 'tok', subscriptionTier: 'pro' },
     });
-    expect(Object.keys(proModels)).toHaveLength(4);
+    expect(Object.keys(proModels)).toHaveLength(5);
+
+    const plusModels = await hooks.provider.models(cfg.provider['gemini-app'], {
+      auth: { type: 'oauth', access: 'tok', subscriptionTier: 'plus' },
+    });
+    expect(Object.keys(plusModels)).toEqual([
+      'gemini-neon',
+      'gemini-hydrogen',
+      'gemini-flash-lite',
+      'gemini-auto',
+    ]);
 
     const freeModels = await hooks.provider.models(cfg.provider['gemini-app'], {
       auth: { type: 'oauth', access: 'tok', subscriptionTier: 'free' },
@@ -274,6 +292,32 @@ describe('sanitizeChatRequest & cloakChatBody', () => {
     expect(normalized.messages.some((m) => m.content === '[Tool execution aborted]')).toBe(
       true,
     );
+  });
+
+  test('passes through gemini-carbon and native_youtube opt-ins', () => {
+    const carbon = _internal.sanitizeChatRequest({
+      model: 'gemini-app/gemini-carbon',
+      messages: [{ role: 'user', content: 'hello' }],
+    });
+    expect(carbon.body.model).toBe('gemini-carbon');
+    expect(() =>
+      normalizeChatRequest(carbon.body, { allowAutoModel: true }),
+    ).not.toThrow();
+
+    const youtube = _internal.sanitizeChatRequest({
+      model: 'gemini-app/gemini-hydrogen',
+      native_youtube: true,
+      messages: [
+        {
+          role: 'user',
+          content: 'Summarize https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        },
+      ],
+    });
+    expect(youtube.body.native_youtube).toBe(true);
+    expect(() =>
+      normalizeChatRequest(youtube.body, { allowAutoModel: true }),
+    ).not.toThrow();
   });
 
   test('maps Anthropic thinking and omits thinking fields on gemini-auto', () => {
@@ -615,6 +659,9 @@ describe('auth.usage, auth.refresh & auth.methods', () => {
           }
           return { payload };
         },
+        fetchGoogleSubscription: async () => ({
+          payload: buildSubscriptionPayload({ tier: 2 }),
+        }),
         refreshOAuthCredential: async () => ({
           access: 'fresh-tok',
           refresh: 'new-ref',
@@ -664,8 +711,8 @@ describe('auth.usage, auth.refresh & auth.methods', () => {
             email: 'ada@example.com',
             subject: 'sub_ada',
           }),
-          fetchGoogleUsageInfo: async () => ({
-            payload: buildUsagePayload({ tier: 3 }),
+          fetchGoogleSubscription: async () => ({
+            payload: buildSubscriptionPayload({ tier: 3 }),
           }),
         },
       },
@@ -726,8 +773,8 @@ describe('auth.usage, auth.refresh & auth.methods', () => {
         email: 'dev@example.com',
         subject: 'sub_dev',
       }),
-      fetchGoogleUsageInfo: async () => ({
-        payload: buildUsagePayload({ tier: 2 }),
+      fetchGoogleSubscription: async () => ({
+        payload: buildSubscriptionPayload({ tier: 2 }),
       }),
     };
 

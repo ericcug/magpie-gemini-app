@@ -4,7 +4,8 @@
 import { lengthDelimited as message, varintField, varint, parse, MAX_MESSAGE_BYTES } from './protobuf.mjs';
 import { TextDecoder } from 'node:util';
 
-export const NATIVE_VERSION = '1.131.4.1198';
+export const NATIVE_VERSION = '1.135.1.1291';
+export const GATEWAY_USER_AGENT = 'gemini-app2api/1.0';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 function text(value) {
   if (typeof value !== 'string') throw new TypeError('Expected string');
@@ -37,9 +38,10 @@ const stringValue = (fields, number) => {
   return value === undefined ? null : utf8.decode(value);
 };
 /** Native ROBINRequestMetadata subset. No device IDs or hardware attestation. */
-export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, clientFunctionCapabilities = false } = {}) {
+export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, clientFunctionCapabilities = false, subscriptionTierCapability = false } = {}) {
   if (!Number.isSafeInteger(clientType) || clientType < 0 || clientType > 255) throw new Error('Explicit client type required');
   if (typeof clientFunctionCapabilities !== 'boolean') throw new TypeError('Invalid client-function capabilities');
+  if (typeof subscriptionTierCapability !== 'boolean') throw new TypeError('Invalid subscription-tier capability');
   const fields = [];
   if (triggerType !== undefined) {if (!Number.isSafeInteger(triggerType)||triggerType<0)throw new Error('Invalid trigger');fields.push(message(1,varintField(1,triggerType)));}
   if (interfaceLanguageCode !== undefined) fields.push(message(2, string(1, interfaceLanguageCode)));
@@ -47,20 +49,25 @@ export function buildRequestMetadata({ clientType, languageCode, interfaceLangua
   fields.push(varintField(4, clientType));
   if (languageCode !== undefined) fields.push(string(7, languageCode));
   if (uiSource !== undefined) {if (!Number.isSafeInteger(uiSource)||uiSource<0)throw new Error('Invalid UI source');fields.push(varintField(5,uiSource));}
-  // Metadata CapabilityType values, distinct from DesktopInfo capability enum 379.
-  if (clientFunctionCapabilities) fields.push(message(6, message(2, Buffer.concat([varint(668), varint(669)]))));
+  // Metadata CapabilityType values (field 6.2), distinct from DesktopInfo capability enum 379.
+  // 529 = ENABLE_USER_SUBSCRIPTION_TIER; 668/669 = CLIENT_TOOLS / ROBIN_OP_CLIENT_FUNCTION_CALL.
+  const capabilities = [];
+  if (subscriptionTierCapability) capabilities.push(529);
+  if (clientFunctionCapabilities) capabilities.push(668, 669);
+  if (capabilities.length) fields.push(message(6, message(2, Buffer.concat(capabilities.map(varint)))));
   if (clientInstanceId !== undefined) fields.push(string(23, clientInstanceId));
   return Buffer.concat(fields);
 }
 // Query.attachments (field 3) -> Attachment.blob (field 1), name (field 2).
 // Blob fields: ID (1), type (2 = 1), MIME (3), source (4 = 1).
 // Upload completes beforehand; raw image bytes are never inline-encoded here.
+export const MAX_NATIVE_IMAGE_ATTACHMENTS = 256;
 function imageAttachments(images) {
-  if (!Array.isArray(images) || images.length > 4) throw new TypeError('Invalid native images');
+  if (!Array.isArray(images) || images.length > MAX_NATIVE_IMAGE_ATTACHMENTS) throw new TypeError('Invalid native images');
   return images.map((image, index) => {
     const extension = image?.mimeType === 'image/png' ? 'png' : image?.mimeType === 'image/jpeg' ? 'jpg' : image?.mimeType === 'image/webp' ? 'webp' : null;
     const id = image?.blobId;
-    if (!extension || Object.hasOwn(image, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s|[\x00-\x1f\x7f]/u.test(id) || Buffer.from(id).toString('utf8') !== id) throw new TypeError('Invalid native image');
+    if (!extension || Object.hasOwn(image, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s|[\x00-\x1f\x7f]/u.test(id) || !id.isWellFormed()) throw new TypeError('Invalid native image');
     const blob = Buffer.concat([string(1, id), varintField(2, 1), string(3, image.mimeType), varintField(4, 1)]);
     return message(3, Buffer.concat([message(1, blob), string(2, `image-${index + 1}.${extension}`)]));
   });
@@ -70,8 +77,9 @@ function imageAttachments(images) {
  * Model IDs and mode numbers are passed explicitly by caller policy.
  * Built-in tools, overage credits and smart model selection default off.
  */
-export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false } = {}) {
+export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true } = {}) {
   if (typeof smartModelSelection !== 'boolean') throw new TypeError('Invalid smart model selection');
+  if (typeof disableNativeTools !== 'boolean') throw new TypeError('Invalid native tools flag');
   const fields = [message(1, Buffer.concat([string(1, userText), ...imageAttachments(images)]))];
   if (modelId !== undefined) fields.push(message(3, string(2, modelId)));
   if (identifiers !== undefined) {
@@ -83,7 +91,7 @@ export function buildClientGenerate({ userText, images = [], systemText, modelId
   }
   fields.push(varintField(5, 1));
   if (clientMetadata !== undefined) fields.push(message(13, buildRequestMetadata(clientMetadata)));
-  fields.push(varintField(15, 1));
+  fields.push(varintField(15, disableNativeTools ? 1 : 0));
   if (systemText !== undefined) fields.push(message(29, string(4, systemText)));
   // Temporary chat keeps the turn out of the account's saved conversation history.
   if (temporaryChat) fields.push(varintField(31, 1));
@@ -93,16 +101,16 @@ export function buildClientGenerate({ userText, images = [], systemText, modelId
   return output;
 }
 
-/** Decode inner ClientGenerateResponse. Thought contents are not exported.
- * Model identity fields are recorded as evidence and verified by caller policy.
- */
-export function decodeClientGenerateResponse(bytes) {
-  const fields = parse(bytes), ids = field(fields, 2);
+/** Decode already-parsed ClientGenerateResponse fields (single-pass helper). */
+export function decodeClientGenerateResponseFields(fields, { includeModels = true } = {}) {
+  const ids = field(fields, 2);
   const models = [];
-  for (const model of fields.filter(value => value.number === 1)) {
-    if (model.wire !== 2) throw new Error('Invalid model response');
-    const item = parse(model.payload), display = field(item, 2);
-    models.push({ responseId: stringValue(item, 1), text: display === undefined ? null : stringValue(parse(display), 1) });
+  if (includeModels) {
+    for (const model of fields.filter(value => value.number === 1)) {
+      if (model.wire !== 2) throw new Error('Invalid model response');
+      const item = parse(model.payload), display = field(item, 2);
+      models.push({ responseId: stringValue(item, 1), text: display === undefined ? null : stringValue(parse(display), 1) });
+    }
   }
   const responseIds = ids === undefined ? [] : parse(ids);
   return {
@@ -115,6 +123,13 @@ export function decodeClientGenerateResponse(bytes) {
     hasToolOperations: fields.some(value => value.number === 7),
     unknownFieldNumbers: fields.filter(value => ![1, 2, 7, 9, 11, 30, 31, 39, 40, 41, 42].includes(value.number)).map(value => value.number)
   };
+}
+
+/** Decode inner ClientGenerateResponse. Thought contents are not exported.
+ * Model identity fields are recorded as evidence and verified by caller policy.
+ */
+export function decodeClientGenerateResponse(bytes) {
+  return decodeClientGenerateResponseFields(parse(bytes));
 }
 
 /** Extension 1014 wrapper field 1 -> streaming ContinuationIdentifiers
@@ -140,31 +155,63 @@ export function frameGrpcMessage(bytes) {
 export class GrpcMessageReader {
   constructor({ maxBytes = MAX_MESSAGE_BYTES } = {}) {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_MESSAGE_BYTES) throw new RangeError('Invalid frame budget');
-    this.maxBytes = maxBytes; this.pending = Buffer.alloc(0); this.closed = false;
+    this.maxBytes = maxBytes;
+    this.header = Buffer.allocUnsafe(5);
+    this.headerBytes = 0;
+    this.expectedLength = null;
+    this.payloadChunks = [];
+    this.payloadBytes = 0;
+    this.closed = false;
   }
   push(bytes) {
     if (this.closed) throw new Error('Reader already closed');
     if (!Buffer.isBuffer(bytes)) throw new TypeError('Expected Buffer');
     const frames = [];
-    // Accept concatenated chunks without allowing an unbounded pending allocation.
     let offset = 0;
     while (offset < bytes.length) {
-      const needed = this.pending.length < 5 ? 5 - this.pending.length : 5 + this.pending.readUInt32BE(1) - this.pending.length;
+      if (this.expectedLength === null) {
+        const take = Math.min(5 - this.headerBytes, bytes.length - offset);
+        bytes.copy(this.header, this.headerBytes, offset, offset + take);
+        this.headerBytes += take;
+        offset += take;
+        if (this.headerBytes < 5) continue;
+        if (this.header[0] !== 0) throw new Error('Compressed gRPC messages not supported');
+        const length = this.header.readUInt32BE(1);
+        if (length > this.maxBytes) throw new RangeError('gRPC frame exceeds budget');
+        if (length === 0) {
+          frames.push(Buffer.alloc(0));
+          this.headerBytes = 0;
+          continue;
+        }
+        this.expectedLength = length;
+        continue;
+      }
+      const needed = this.expectedLength - this.payloadBytes;
       const take = Math.min(needed, bytes.length - offset);
-      this.pending = Buffer.concat([this.pending, bytes.subarray(offset, offset + take)]);
+      const slice = bytes.subarray(offset, offset + take);
       offset += take;
-      if (this.pending.length < 5) continue;
-      if (this.pending[0] !== 0) throw new Error('Compressed gRPC messages not supported');
-      const length = this.pending.readUInt32BE(1);
-      if (length > this.maxBytes) throw new RangeError('gRPC frame exceeds budget');
-      if (this.pending.length === length + 5) {
-        frames.push(this.pending.subarray(5)); this.pending = Buffer.alloc(0);
+      this.payloadBytes += take;
+      const owned = Buffer.from(slice);
+      if (this.payloadChunks.length === 0 && this.payloadBytes === this.expectedLength) {
+        frames.push(owned);
+        this.headerBytes = 0;
+        this.expectedLength = null;
+        this.payloadBytes = 0;
+        continue;
+      }
+      this.payloadChunks.push(owned);
+      if (this.payloadBytes === this.expectedLength) {
+        frames.push(Buffer.concat(this.payloadChunks, this.expectedLength));
+        this.headerBytes = 0;
+        this.expectedLength = null;
+        this.payloadChunks = [];
+        this.payloadBytes = 0;
       }
     }
     return frames;
   }
   finish() {
     this.closed = true;
-    if (this.pending.length) throw new Error('Truncated gRPC stream');
+    if (this.headerBytes > 0 || this.expectedLength !== null) throw new Error('Truncated gRPC stream');
   }
 }

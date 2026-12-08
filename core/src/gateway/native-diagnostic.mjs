@@ -15,8 +15,11 @@ export const NATIVE_DIAGNOSTIC_LIMITS = Object.freeze({
 });
 const L = NATIVE_DIAGNOSTIC_LIMITS;
 const eventNames = new Set(['provider_stop', 'provider_cleanup', 'provider_success', 'provider_failure',
+  'early_stop_post_tool_hallucination', 'early_stop_post_tool_error',
+  'post_complete_idle_finish', 'post_complete_idle_timeout', 'post_tool_error_idle_finish',
+  'post_tool_idle_timeout', 'post_output_idle_timeout',
   'transport_open', 'local_stream_close', 'local_session_destroy', 'local_signal_abort', 'local_cancel',
-  'transport_failure', 'transport_deadline', 'peer_headers', 'peer_trailers', 'peer_reset',
+  'transport_failure', 'transport_deadline', 'transport_ping_timeout', 'peer_headers', 'peer_trailers', 'peer_reset',
   'peer_goaway', 'stream_error', 'stream_close', 'stream_end', 'peer_data', 'local_half_close',
   'peer_connection_end', 'peer_connection_close']);
 const numberKeys = new Set(['httpStatus', 'grpcStatus', 'rstCode', 'requestedCode', 'goawayCode',
@@ -100,14 +103,17 @@ export class NativeDiagnostic {
     this.now = now; this.monotonic = monotonic;
   }
   claim(requestId) {
+    if (process.platform === 'win32') return null;
     let fd;
     try {
       if (!this.directory || !/^req_[a-f0-9-]{36}$/.test(requestId)) return null;
+      const armPath = path.join(this.directory, NATIVE_DIAGNOSTIC_FILES.arm);
+      const armStat = fs.lstatSync(armPath, { throwIfNoEntry: false });
+      if (!armStat || !privateRegular(armStat)) return null;
       const directory = fs.lstatSync(this.directory);
       if (!directory.isDirectory() || (directory.mode & 0o077) !== 0) return null;
       const files = Object.fromEntries(Object.entries(NATIVE_DIAGNOSTIC_FILES).map(([key, name]) => [key, path.join(this.directory, name)]));
       if (fs.existsSync(files.claimed) || fs.existsSync(files.result)) return null;
-      if (!privateRegular(fs.lstatSync(files.arm))) return null;
       fd = fs.openSync(files.arm, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       const stat = fs.fstatSync(fd);
       if (!privateRegular(stat) || stat.size > 256 || stat.size < 1) return null;

@@ -1,5 +1,5 @@
 // Syncs shared protocol/wire core modules from upstream:
-// https://github.com/ShawTim/gemini-app2api (MIT License, last synced: d3954f2 / v1.5.1)
+// https://github.com/ShawTim/gemini-app2api (MIT License, last synced: 972a822 / v1.13.2)
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
-const sourceRoot = path.resolve(pkgRoot, '..', 'gemini-app2api');
+const sourceRoot = path.resolve(
+  process.env.GEMINI_APP2API_ROOT || path.join(pkgRoot, '..', 'gemini-app2api'),
+);
 const coreRoot = path.join(pkgRoot, 'core');
 
 export const CORE_FILES = [
@@ -24,9 +26,11 @@ export const CORE_FILES = [
   'src/image-input.mjs',
   'src/image-url.mjs',
   'src/gateway/oauth-client-defaults.mjs',
+  'src/gateway/outbound-proxy.mjs',
   'src/gateway/automatic-recovery.mjs',
   'src/gateway/image-download.mjs',
   'src/gateway/image-upload.mjs',
+  'src/gateway/native-conversation-cleanup.mjs',
   'src/gateway/native-diagnostic.mjs',
   'src/gateway/native-evidence.mjs',
   'src/gateway/native-response-limits.mjs',
@@ -42,6 +46,7 @@ export const CORE_FILES = [
   'src/gateway/soft-error.mjs',
   'src/gateway/structured-output.mjs',
   'src/gateway/subscription.mjs',
+  'src/gateway/subscription-transport.mjs',
   'src/gateway/terms.mjs',
 ];
 

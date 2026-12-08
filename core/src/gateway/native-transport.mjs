@@ -9,15 +9,22 @@ import { buildConsumerToolInitial } from "../../native-wire/consumer-tool-codec.
 import {
   lengthDelimited as m,
   varintField as v,
+  varint,
+  MAX_MESSAGE_BYTES,
 } from "../../native-wire/protobuf.mjs";
 import {
   GrpcMessageReader,
   frameGrpcMessage,
+  NATIVE_VERSION,
+  GATEWAY_USER_AGENT,
 } from "../../native-wire/robin-current.mjs";
 import { fault } from "./oauth-client-defaults.mjs";
 import { PROMPT_MAX_BYTES } from "../openai-contract.mjs";
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './native-response-limits.mjs';
 import { observeNative } from './native-diagnostic.mjs';
+import { connectHttp2 } from './outbound-proxy.mjs';
+export const DEFAULT_HTTP2_PING_INTERVAL_MS = 15_000;
+export const DEFAULT_HTTP2_PING_TIMEOUT_MS = 30_000;
 export const MIN_CONNECT_ATTEMPT_TIMEOUT_MS = 5000;
 // Node v22 defaults Happy Eyeballs per-family attempt timeout to 250ms, which aborts
 // IPv4 connects over high-RTT VPN tunnels when IPv6 returns immediate EHOSTUNREACH.
@@ -34,9 +41,44 @@ ensureConnectAttemptTimeout();
 export const NATIVE_ORIGIN = "https://robinfrontend-pa.googleapis.com";
 export const NATIVE_RPC =
   "/assistant.mobile.robin.RobinService/ProcessQuery";
-// ProcessQuery compatibility snapshot checked against native 1.135.1.1291.
+// ProcessQuery compatibility snapshot shared with native-wire/robin-current.mjs.
 // A protocol constant, not a runtime App dependency or copied device identity.
-export const NATIVE_COMPATIBILITY_VERSION = "1.135.1.1291";
+export const NATIVE_COMPATIBILITY_VERSION = NATIVE_VERSION;
+const FRAME2_LEAD = Buffer.concat([v(1, 1), varint(1007n * 8n + 2n)]);
+const FRAME2_INNER_TAG = varint(1n * 8n + 2n);
+const FRAME3_WIRE = frameGrpcMessage(
+  Buffer.concat([v(1, 1), m(1007, m(2, Buffer.alloc(0)))]),
+);
+function buildTurnWire(initial, textBytes) {
+  if (!Buffer.isBuffer(initial) || initial.length > MAX_MESSAGE_BYTES) {
+    throw new RangeError("Message exceeds budget");
+  }
+  const textLenVarint = varint(textBytes.length);
+  const innerLen = FRAME2_INNER_TAG.length + textLenVarint.length + textBytes.length;
+  const outerLenVarint = varint(innerLen);
+  const frame2Len = FRAME2_LEAD.length + outerLenVarint.length + innerLen;
+  if (frame2Len > MAX_MESSAGE_BYTES) {
+    throw new RangeError("Message exceeds budget");
+  }
+  const totalBytes = 5 + initial.length + 5 + frame2Len + FRAME3_WIRE.length;
+  if (totalBytes > 16 * 1024 * 1024) throw fault("PROMPT_TOO_LARGE", 413);
+  const wire = Buffer.allocUnsafe(totalBytes);
+  let offset = 0;
+  wire[offset] = 0;
+  wire.writeUInt32BE(initial.length, offset + 1);
+  offset += 5;
+  offset += initial.copy(wire, offset);
+  wire[offset] = 0;
+  wire.writeUInt32BE(frame2Len, offset + 1);
+  offset += 5;
+  offset += FRAME2_LEAD.copy(wire, offset);
+  offset += outerLenVarint.copy(wire, offset);
+  offset += FRAME2_INNER_TAG.copy(wire, offset);
+  offset += textLenVarint.copy(wire, offset);
+  offset += textBytes.copy(wire, offset);
+  FRAME3_WIRE.copy(wire, offset);
+  return wire;
+}
 export function openDirectTurn(
   token,
   {
@@ -48,12 +90,15 @@ export function openDirectTurn(
     temporaryChat = true,
     continuation,
     timeoutMs = 180000,
+    pingIntervalMs = DEFAULT_HTTP2_PING_INTERVAL_MS,
+    pingTimeoutMs = DEFAULT_HTTP2_PING_TIMEOUT_MS,
     signal,
     allowNativeTools = false,
     emitHeaders = false,
     diagnostic,
+    onHeaders,
   } = {},
-  { connect = http2.connect } = {},
+  { connect = connectHttp2 } = {},
 ) {
   if (
     typeof token !== "string" ||
@@ -74,7 +119,8 @@ export function openDirectTurn(
     throw fault("INVALID_TIMEOUT");
   if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
   const text = messages[0].content;
-  if (Buffer.byteLength(text) > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
+  if (Buffer.byteLength(text, "utf8") > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
+  const textBytes = Buffer.from(text, "utf8");
   const initial = buildConsumerToolInitial({
     userText: text,
     images,
@@ -94,22 +140,20 @@ export function openDirectTurn(
       uiSource: 1,
     },
   }, { maxInputBytes: PROMPT_MAX_BYTES });
-  const wire = Buffer.concat(
-    [
-      initial,
-      Buffer.concat([v(1, 1), m(1007, m(1, Buffer.from(text)))]),
-      Buffer.concat([v(1, 1), m(1007, m(2, Buffer.alloc(0)))]),
-    ].map(frameGrpcMessage),
-  );
-  if (wire.length > 16 * 1024 * 1024) throw fault("PROMPT_TOO_LARGE", 413);
+  let wire = buildTurnWire(initial, textBytes);
+  const requestBytes = wire.length;
   const note = (name, values) => observeNative(diagnostic, 'event', name, values);
-  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: wire.length });
+  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes });
   let client,
     socket,
     connectionEnd = null,
     streamCloseCode = null,
     request,
     timer,
+    pingTimer = null,
+    pingAckTimer = null,
+    pingInFlight = false,
+    lastInboundAt = Date.now(),
     closed = false,
     ended = false,
     error = null,
@@ -122,6 +166,7 @@ export function openDirectTurn(
     queued = 0;
   const items = [],
     reader = new GrpcMessageReader({ maxBytes: RESPONSE_LIMITS.frameBytes });
+  let itemHead = 0;
   const detachSocketListeners = () => {
     const current = socket;
     socket = null;
@@ -140,8 +185,20 @@ export function openDirectTurn(
   };
   const socketEnd = () => connectionEnded('end');
   const socketClose = () => connectionEnded('close');
+  const stopPing = () => {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    if (pingAckTimer) {
+      clearTimeout(pingAckTimer);
+      pingAckTimer = null;
+    }
+    pingInFlight = false;
+  };
   const stop = () => {
     clearTimeout(timer);
+    stopPing();
     signal?.removeEventListener("abort", abort);
     detachSocketListeners();
     note('local_stream_close', { requestedCode: ended ? 0 : 8, rstCode: request?.rstCode });
@@ -153,6 +210,7 @@ export function openDirectTurn(
     if (typeof session?.close !== "function") { destroy(); return; }
     // Graceful session shutdown flushes RST_STREAM before closing the socket.
     // A hard bound still prevents a peer from holding cleanup open forever.
+    try { session?.socket?.unref?.(); } catch {}
     const cleanup = setTimeout(destroy, 250); cleanup.unref();
     session.once?.("close", () => clearTimeout(cleanup));
     try { session.close(); } catch { clearTimeout(cleanup); destroy(); }
@@ -187,8 +245,17 @@ export function openDirectTurn(
       return this;
     },
     next() {
-      if (items.length) {
-        const value = items.shift();
+      if (itemHead < items.length) {
+        const value = items[itemHead];
+        items[itemHead] = undefined;
+        itemHead++;
+        if (itemHead === items.length) {
+          items.length = 0;
+          itemHead = 0;
+        } else if (itemHead >= 64 && itemHead * 2 >= items.length) {
+          items.splice(0, itemHead);
+          itemHead = 0;
+        }
         queued -= value.bytes?.length ?? 0;
         return Promise.resolve({ value, done: false });
       }
@@ -209,6 +276,7 @@ export function openDirectTurn(
     note('local_cancel');
     closed = true;
     items.length = 0;
+    itemHead = 0;
     queued = 0;
     if (waiting) {
       waiting.resolve({ done: true });
@@ -264,6 +332,7 @@ export function openDirectTurn(
     client = connect(NATIVE_ORIGIN);
     try {
       socket = client.socket;
+      socket?.setKeepAlive?.(true, 15_000);
       socket?.prependOnceListener?.('end', socketEnd);
       socket?.prependOnceListener?.('close', socketClose);
     } catch {
@@ -271,6 +340,65 @@ export function openDirectTurn(
     }
     client.on("error", () => fail("NATIVE_CONNECTION_FAILED"));
     if (diagnostic) client.on('goaway', code => note('peer_goaway', { goawayCode: code }));
+    if (Number.isInteger(pingIntervalMs) && pingIntervalMs > 0 && typeof client.ping === "function") {
+      let pingSeq = 0, activePingSeq = 0;
+      pingTimer = setInterval(() => {
+        if (closed || ended || client.closed || client.destroyed || client.connecting || pingInFlight) return;
+        const seq = ++pingSeq;
+        activePingSeq = seq;
+        const pingStartedAt = Date.now();
+        pingInFlight = true;
+        let pingQueued = true;
+        let sent = false;
+        try {
+          sent = client.ping((err) => {
+            if (!pingQueued || seq !== activePingSeq) return;
+            if (pingAckTimer) {
+              clearTimeout(pingAckTimer);
+              pingAckTimer = null;
+            }
+            pingInFlight = false;
+            if (closed || ended) return;
+            if (err) {
+              if (err.code === 'ERR_HTTP2_PING_CANCEL') return;
+              note('transport_ping_timeout');
+              fail('NATIVE_CONNECTION_FAILED');
+              return;
+            }
+            lastInboundAt = Date.now();
+          });
+        } catch {
+          pingQueued = false;
+          if (activePingSeq === seq) activePingSeq = 0;
+          pingInFlight = false;
+          return;
+        }
+        if (sent === false) {
+          pingQueued = false;
+          if (activePingSeq === seq) activePingSeq = 0;
+          pingInFlight = false;
+          return;
+        }
+        if (Number.isInteger(pingTimeoutMs) && pingTimeoutMs > 0 && !closed && !ended && pingInFlight && activePingSeq === seq) {
+          const armAckWatchdog = (delayMs) => {
+            pingAckTimer = setTimeout(() => {
+              pingAckTimer = null;
+              if (closed || ended || !pingInFlight || activePingSeq !== seq) return;
+              const idleSinceInbound = Date.now() - lastInboundAt;
+              if (lastInboundAt >= pingStartedAt && idleSinceInbound < pingTimeoutMs) {
+                armAckWatchdog(Math.max(1, pingTimeoutMs - idleSinceInbound));
+                return;
+              }
+              note('transport_ping_timeout');
+              fail('NATIVE_CONNECTION_FAILED');
+            }, delayMs);
+            pingAckTimer.unref();
+          };
+          armAckWatchdog(pingTimeoutMs);
+        }
+      }, pingIntervalMs);
+      pingTimer.unref();
+    }
     request = client.request({
       ":method": "POST",
       ":path": NATIVE_RPC,
@@ -278,14 +406,16 @@ export function openDirectTurn(
       "content-type": "application/grpc",
       "grpc-timeout": `${timeoutMs}m`,
       te: "trailers",
-      "user-agent": "gemini-app2api/1.0",
+      "user-agent": GATEWAY_USER_AGENT,
     });
     request.on("response", headers => {
+      lastInboundAt = Date.now();
       note('peer_headers', { httpStatus: Number(headers[':status']), grpcStatus: Number(headers['grpc-status']) });
+      if (typeof onHeaders === 'function') try { onHeaders(); } catch {}
       status(headers);
       if (emitHeaders && !closed && httpStatus === 200) push({ type: 'headers', httpStatus });
     });
-    request.on("trailers", headers => { note('peer_trailers', { grpcStatus: Number(headers['grpc-status']) }); status(headers); });
+    request.on("trailers", headers => { lastInboundAt = Date.now(); note('peer_trailers', { grpcStatus: Number(headers['grpc-status']) }); status(headers); });
     request.on("error", () => {
       note('stream_error', { rstCode: request?.rstCode });
       if (!rejectPeerReset()) fail("NATIVE_STREAM_FAILED");
@@ -297,6 +427,7 @@ export function openDirectTurn(
     });
     request.on("data", (chunk) => {
       if (closed) return;
+      lastInboundAt = Date.now();
       note('peer_data', { bytes: chunk.length });
       try {
         received += chunk.length;
@@ -310,6 +441,7 @@ export function openDirectTurn(
       }
     });
     request.on("end", () => {
+      lastInboundAt = Date.now();
       note('stream_end', { rstCode: request?.rstCode });
       if (closed) return;
       // Node may emit readable 'end' for RST_STREAM(CANCEL). That is not a successful end.
@@ -319,13 +451,17 @@ export function openDirectTurn(
         push({ type: "end", httpStatus, grpcStatus });
         ended = true;
         clearTimeout(timer);
+        stopPing();
       } catch {
         fail("NATIVE_FRAME_REJECTED");
       }
     });
-    note('local_half_close', { bytes: wire.length });
-    request.end(wire);
+    note('local_half_close', { bytes: requestBytes });
+    const payloadToSend = wire;
+    wire = null;
+    request.end(payloadToSend);
   } catch {
+    wire = null;
     fail("NATIVE_CONNECTION_FAILED");
   }
   return {
@@ -340,7 +476,7 @@ export function openDirectTurn(
       ...(streamCloseCode !== null ? { streamCloseCode } : {}),
       ended,
       receivedBytes: received,
-      requestBytes: wire.length,
+      requestBytes,
     }),
   };
 }
