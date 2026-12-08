@@ -46,6 +46,34 @@ npm test
 
 Free accounts are automatically filtered to `gemini-auto`, and `gemini-carbon` is hidden from `Free` / `AI Plus` accounts, by the `provider.models` hook.
 
+## Configuration in Magpie
+
+### Provider switches (Provider editor → Plugin options)
+
+| Switch | Default | Effect |
+| :--- | :--- | :--- |
+| `cloak_sheet` | On | Insert a zero-width space into standalone `sheet` words to avoid the upstream stall. |
+| `native_youtube` | On | Allow `native_youtube: true` requests; Off rejects them before Google is called. |
+| `allow_remote_images` | On | Download public `http(s)` image URLs; Off accepts only `data:` / inline images. |
+
+### Plugin package options (Plugins page → Installed → Options)
+
+These are numbers, set as JSON; they are separate from the Off/On switches above.
+
+```json
+{
+  "maxConcurrency": 4,
+  "timeoutMs": 120000
+}
+```
+
+- `maxConcurrency`: default per-account concurrency declared by the plugin (`1`–`64`). A concurrency value saved on the provider in Magpie's routing/editor still overrides it.
+- `timeoutMs`: native turn timeout in milliseconds (`5000`–`600000`). `GEMINI_TURN_TIMEOUT_MS` is used when this option is absent.
+
+### MCP
+
+MCP is **not part of this provider plugin**. Magpie has its own MCP hub under **Library → MCP**; use that to connect MCP servers. The upstream gateway's `POST /mcp` endpoint belongs to its self-hosted gateway, not to the Magpie provider plugin.
+
 ## Authentication & Privacy
 
 - **Sign-in target**: Authenticates with Google Gemini App (`gemini.google.com` / `robinfrontend-pa.googleapis.com`) using Google OAuth 2.0 loopback (`magpie plugin login gemini-app`). Supports both automatic localhost callback in a browser and manual redirect-URL paste for SSH/headless environments.

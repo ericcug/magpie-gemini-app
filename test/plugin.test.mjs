@@ -182,6 +182,30 @@ describe('Entry export hygiene & hooks', () => {
     expect(Object.keys(freeModels)).toEqual(['gemini-auto']);
     expect(savedAuth).toBeNull();
   });
+
+  test('plugin options configure concurrency and are validated', async () => {
+    const hooks = await pluginDefault.server(
+      {},
+      { maxConcurrency: 7, timeoutMs: 30000 },
+    );
+    expect(hooks.auth.maxConcurrency).toBe(7);
+    expect(hooks.auth.options.map((option) => option.key)).toEqual([
+      'cloak_sheet',
+      'native_youtube',
+      'allow_remote_images',
+    ]);
+    const loaded = await hooks.auth.loader(async () => ({
+      type: 'oauth',
+      access: 'tok',
+    }));
+    expect(typeof loaded.fetch).toBe('function');
+
+    const fallback = await pluginDefault.server(
+      {},
+      { maxConcurrency: 0, timeoutMs: 1 },
+    );
+    expect(fallback.auth.maxConcurrency).toBe(4);
+  });
 });
 
 describe('sanitizeChatRequest & cloakChatBody', () => {
@@ -624,6 +648,67 @@ describe('createGeminiFetch end-to-end with mocked openTurn', () => {
     expect(toolAttempts).toBe(2);
     const recoveredJson = await rRecovered.json();
     expect(recoveredJson.choices[0].message.tool_calls[0].function.name).toBe('echo');
+  });
+
+  test('plugin switches reject disabled native YouTube and remote images before upstream', async () => {
+    let turns = 0;
+    const fetchFn = _internal.createGeminiFetch(
+      async () => ({ type: 'oauth', access: 'tok' }),
+      {
+        getOption: (key) =>
+          key === 'native_youtube' || key === 'allow_remote_images'
+            ? false
+            : true,
+        deps: {
+          openTurn: () => {
+            turns++;
+            return {
+              events: (async function* () {})(),
+              cancel() {},
+              getSafeStatus: () => ({ httpStatus: null, grpcStatus: null, ended: false }),
+            };
+          },
+        },
+      },
+    );
+
+    const youtube = await fetchFn('https://x/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'gemini-hydrogen',
+        native_youtube: true,
+        messages: [
+          {
+            role: 'user',
+            content: 'Summarize https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          },
+        ],
+      }),
+    });
+    expect(youtube.status).toBe(403);
+    expect((await youtube.json()).error.code).toBe('NATIVE_YOUTUBE_DISABLED');
+
+    const remote = await fetchFn('https://x/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'gemini-hydrogen',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'What is this?' },
+              {
+                type: 'image_url',
+                image_url: { url: 'https://example.com/a.png' },
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    expect(remote.status).toBe(403);
+    expect((await remote.json()).error.code).toBe('REMOTE_IMAGES_DISABLED');
+    expect(turns).toBe(0);
   });
 });
 

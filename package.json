@@ -40,6 +40,10 @@
   "magpie": {
     "name": "Google Gemini App",
     "maxConcurrency": 4,
+    "options": {
+      "maxConcurrency": 4,
+      "timeoutMs": 120000
+    },
     "summary": {
       "en": "Direct native HTTP/2 Google Gemini App provider with official quota windows and multi-account support.",
       "zh": "原生 HTTP/2 直连 Google Gemini App，支持官方 5h/每周配额与多账号调度。"

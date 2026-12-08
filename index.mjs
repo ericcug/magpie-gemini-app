@@ -47,7 +47,61 @@ const CLOAK_SHEET_OPTION = {
   default: true,
 };
 
-const GeminiAppPlugin = async (input = {}) => {
+const NATIVE_YOUTUBE_OPTION = {
+  key: 'native_youtube',
+  label: 'Allow native YouTube analysis',
+  labels: {
+    zh: '允许原生 YouTube 视频分析',
+    'zh-TW': '允許原生 YouTube 影片分析',
+  },
+  description:
+    'Allow requests with native_youtube=true to ask Gemini to inspect a public YouTube video. Off rejects those requests before they reach Google.',
+  descriptions: {
+    zh: '允许带 native_youtube=true 的请求让 Gemini 分析公开 YouTube 视频；关闭时会在发往 Google 前拒绝这类请求。',
+    'zh-TW': '允許帶 native_youtube=true 的請求讓 Gemini 分析公開 YouTube 影片；關閉時會在送往 Google 前拒絕這類請求。',
+  },
+  default: true,
+  placement: 'top',
+};
+
+const ALLOW_REMOTE_IMAGES_OPTION = {
+  key: 'allow_remote_images',
+  label: 'Allow remote image URLs',
+  labels: {
+    zh: '允许远程图片 URL',
+    'zh-TW': '允許遠端圖片 URL',
+  },
+  description:
+    'Download http(s) image URLs from public addresses. Off accepts only data: image URLs and inline image data.',
+  descriptions: {
+    zh: '从公网地址下载 http(s) 图片 URL；关闭时只接受 data: 图片 URL 和内联图片数据。',
+    'zh-TW': '從公網位址下載 http(s) 圖片 URL；關閉時只接受 data: 圖片 URL 和內嵌圖片資料。',
+  },
+  default: true,
+  placement: 'top',
+};
+
+const DEFAULT_MAX_CONCURRENCY = 4;
+
+function normalizePluginOptions(options) {
+  const raw = options && typeof options === 'object' ? options : {};
+  const maxConcurrency =
+    Number.isInteger(raw.maxConcurrency) &&
+    raw.maxConcurrency >= 1 &&
+    raw.maxConcurrency <= 64
+      ? raw.maxConcurrency
+      : DEFAULT_MAX_CONCURRENCY;
+  const timeoutMs =
+    Number.isInteger(raw.timeoutMs) &&
+    raw.timeoutMs >= 5000 &&
+    raw.timeoutMs <= 600_000
+      ? raw.timeoutMs
+      : undefined;
+  return { maxConcurrency, timeoutMs };
+}
+
+const GeminiAppPlugin = async (input = {}, options = {}) => {
+  const pluginOptions = normalizePluginOptions(options);
   const client = input?.client;
   const getOption = (key) => input?.magpie?.option?.(PROVIDER_ID, key);
 
@@ -64,16 +118,23 @@ const GeminiAppPlugin = async (input = {}) => {
 
     auth: {
       provider: PROVIDER_ID,
-      maxConcurrency: 4,
+      maxConcurrency: pluginOptions.maxConcurrency,
       refreshLead: 5 * 60 * 1000,
-      options: [CLOAK_SHEET_OPTION],
+      options: [
+        CLOAK_SHEET_OPTION,
+        NATIVE_YOUTUBE_OPTION,
+        ALLOW_REMOTE_IMAGES_OPTION,
+      ],
       methods: createOAuthMethods(),
       refresh: async (auth) => refreshOAuthCredential(auth),
       usage: createUsageHandler({ client }),
       async loader(getAuth) {
         return {
           baseURL: BASE_URL,
-          fetch: createGeminiFetch(getAuth, { getOption }),
+          fetch: createGeminiFetch(getAuth, {
+            getOption,
+            timeoutMs: pluginOptions.timeoutMs,
+          }),
         };
       },
     },
