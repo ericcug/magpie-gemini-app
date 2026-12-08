@@ -193,6 +193,7 @@ describe('Entry export hygiene & hooks', () => {
       'cloak_sheet',
       'native_youtube',
       'allow_remote_images',
+      'prefix_cache',
     ]);
     const loaded = await hooks.auth.loader(async () => ({
       type: 'oauth',
@@ -678,6 +679,74 @@ describe('createGeminiFetch end-to-end with mocked openTurn', () => {
     expect(toolAttempts).toBe(2);
     const recoveredJson = await rRecovered.json();
     expect(recoveredJson.choices[0].message.tool_calls[0].function.name).toBe('echo');
+  });
+
+  test('prefix cache seeds and reuses a continuation handle when enabled', async () => {
+    const contexts = [];
+    class FakeProvider {
+      constructor() {}
+      async runTurn(_account, canonical, _onDelta, context) {
+        contexts.push(context);
+        const continued = Boolean(context.continuation);
+        return {
+          id: continued ? 'resp_2' : 'resp_1',
+          model: canonical.model,
+          content: continued ? 'second answer' : 'first answer',
+          calls: [],
+          resolvedModeCategory: 1,
+          continuationHandle: {
+            conversationId: 'conv-1',
+            bytes: Buffer.from(continued ? 'handle-2' : 'handle-1'),
+          },
+        };
+      }
+    }
+    const fetchFn = _internal.createGeminiFetch(
+      async () => ({ type: 'oauth', access: 'tok', accountId: 'a@example.com' }),
+      {
+        getOption: (key) => key === 'prefix_cache',
+        deps: { NativeDirectProvider: FakeProvider },
+      },
+    );
+    const headers = { 'x-magpie-session': 'session-1' };
+    const first = await fetchFn('https://x/chat/completions', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'gemini-hydrogen',
+        messages: [
+          { role: 'user', content: 'hi' },
+          { role: 'assistant', content: 'hello' },
+          { role: 'user', content: 'again' },
+        ],
+      }),
+    });
+    expect(first.status).toBe(200);
+    expect(contexts[0].captureContinuation).toBe(true);
+    expect(contexts[0].continuation).toBeUndefined();
+
+    const second = await fetchFn('https://x/chat/completions', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'gemini-hydrogen',
+        messages: [
+          { role: 'user', content: 'hi' },
+          { role: 'assistant', content: 'hello' },
+          { role: 'user', content: 'again' },
+          { role: 'assistant', content: 'first answer' },
+          { role: 'user', content: 'next' },
+        ],
+      }),
+    });
+    expect(second.status).toBe(200);
+    expect(contexts[1].continuation).toEqual({
+      bytes: Buffer.from('handle-1'),
+      expectedConvId: 'conv-1',
+    });
+    expect(contexts[1].wireMessages).toEqual([
+      { role: 'user', content: '[User]\nnext' },
+    ]);
   });
 
   test('plugin switches reject disabled native YouTube and remote images before upstream', async () => {

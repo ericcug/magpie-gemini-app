@@ -33,6 +33,7 @@ npm test
 - **Models & Tier Filtering (`provider.models`)**: Exposes all supported Gemini App models for eligible paid subscriptions, restricts `Free` accounts to `gemini-auto`, and hides `gemini-carbon` from `Free` / `AI Plus` accounts.
 - **Full Tool Calling, Structured Outputs, Images, and Thinking**: Supports caller-validated tool execution, `response_format` JSON Schema, PNG/JPEG/WebP image inputs, `native_search` / `native_youtube` opt-ins, and `minimal`–`xhigh` reasoning effort.
 - **Built-in `cloak_sheet` Option**: Automatically inserts a zero-width space into standalone `sheet` words in prompts and tool descriptions (enabled by default; toggleable in Magpie plugin options) to work around a Google `ProcessQuery` upstream hang without modifying tool names or parameter keys.
+- **Optional Prefix Cache (`prefix_cache`)**: Reuses a Gemini continuation handle for repeated stateless conversation prefixes, sending only new messages instead of the full history. Off by default; falls back to full replay if the handle is stale.
 
 ## Models
 
@@ -55,6 +56,7 @@ Free accounts are automatically filtered to `gemini-auto`, and `gemini-carbon` i
 | `cloak_sheet` | On | Insert a zero-width space into standalone `sheet` words to avoid the upstream stall. |
 | `native_youtube` | On | Allow `native_youtube: true` requests; Off rejects them before Google is called. |
 | `allow_remote_images` | On | Download public `http(s)` image URLs; Off accepts only `data:` / inline images. |
+| `prefix_cache` | Off | Experimental: reuse a Gemini continuation handle and send only new messages when a stateless client repeats the same conversation prefix. Off sends full history every turn. |
 
 ### Plugin package options (Plugins page → Installed → Options)
 
@@ -80,7 +82,7 @@ MCP is **not part of this provider plugin**. Magpie has its own MCP hub under **
 
 ### Upstream gateway-only settings
 
-These upstream settings have no equivalent in a provider plugin and are handled by Magpie itself or are unsupported by the upstream core: `host` / `port`, `mcpEnabled`, `queueWaitMs` / `queueMaxPending` (use Magpie routing queue settings), `downgradeBackoffRetries`, `prefixCacheEnabled` / `continuation` (the upstream core intentionally rejects continuation), `sessionTtlMs` / `maxSessions`, and `maxBodyBytes`.
+These upstream settings have no equivalent in a provider plugin and are handled by Magpie itself or are unsupported by the upstream core: `host` / `port`, `mcpEnabled`, `queueWaitMs` / `queueMaxPending` (use Magpie routing queue settings), `downgradeBackoffRetries`, `continuation` (the core's constructor flag; prefix reuse is available through the `prefix_cache` switch instead), `sessionTtlMs` / `maxSessions`, and `maxBodyBytes`.
 
 ## Authentication & Privacy
 

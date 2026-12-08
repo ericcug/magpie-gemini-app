@@ -81,6 +81,23 @@ const ALLOW_REMOTE_IMAGES_OPTION = {
   placement: 'top',
 };
 
+const PREFIX_CACHE_OPTION = {
+  key: 'prefix_cache',
+  label: 'Reuse Gemini conversation prefix (experimental)',
+  labels: {
+    zh: '复用 Gemini 会话前缀（实验性）',
+    'zh-TW': '重複使用 Gemini 會話前綴（實驗性）',
+  },
+  description:
+    'Send only the new messages when a stateless client repeats the same conversation prefix, using a Gemini continuation handle. Off sends the full history every turn.',
+  descriptions: {
+    zh: '无状态客户端重复同一会话前缀时，只发送新增消息并复用 Gemini continuation handle；关闭时每轮发送完整历史。',
+    'zh-TW': '無狀態用戶端重複同一會話前綴時，只傳送新增訊息並重複使用 Gemini continuation handle；關閉時每輪傳送完整歷史。',
+  },
+  default: false,
+  placement: 'top',
+};
+
 const DEFAULT_MAX_CONCURRENCY = 4;
 
 function normalizePluginOptions(options) {
@@ -136,6 +153,7 @@ const GeminiAppPlugin = async (input = {}, options = {}) => {
         CLOAK_SHEET_OPTION,
         NATIVE_YOUTUBE_OPTION,
         ALLOW_REMOTE_IMAGES_OPTION,
+        PREFIX_CACHE_OPTION,
       ],
       methods: createOAuthMethods(),
       refresh: async (auth) => refreshOAuthCredential(auth),
