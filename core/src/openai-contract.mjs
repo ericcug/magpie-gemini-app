@@ -22,11 +22,24 @@ export const MODEL_ALIASES = Object.freeze({ 'gemini-argon': 'gemini-neon' });
 // Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), ULTRA=8 (Gemini 4 Carbon, eligible Google AI Pro / Ultra accounts), FAST=1 (Gemini 4 Hydrogen), FLASH_LITE=6. Never auto/Plus.
 export const MODEL_MODES = Object.freeze({ 'gemini-neon': 3, 'gemini-carbon': 8, 'gemini-hydrogen': 1, 'gemini-flash-lite': 6 });
 export const NATIVE_SEARCH_THINKING_LEVELS = Object.freeze({
+  'gemini-neon': Object.freeze([0, 1, 2]),
+  'gemini-hydrogen': Object.freeze([0, 1, 2]),
+});
+export const NATIVE_YOUTUBE_THINKING_LEVELS = Object.freeze({
   'gemini-neon': Object.freeze([2]),
   'gemini-hydrogen': Object.freeze([0, 1, 2]),
 });
 export function isNativeSearchModeAllowed(model, thinkingLevel) {
   return typeof model === 'string' && Object.hasOwn(NATIVE_SEARCH_THINKING_LEVELS, model) && NATIVE_SEARCH_THINKING_LEVELS[model].includes(thinkingLevel);
+}
+export function isNativeYoutubeModeAllowed(model, thinkingLevel) {
+  return typeof model === 'string' && Object.hasOwn(NATIVE_YOUTUBE_THINKING_LEVELS, model) && NATIVE_YOUTUBE_THINKING_LEVELS[model].includes(thinkingLevel);
+}
+export function isNativeToolThinkingPromotionAllowed(toolMode, model, thinkingLevel) {
+  if (thinkingLevel !== 0) return false;
+  if (toolMode === 'youtube_tool') return model === 'gemini-hydrogen';
+  if (toolMode === 'google') return model === 'gemini-hydrogen' || model === 'gemini-neon';
+  return false;
 }
 const PUBLIC_YOUTUBE_HOSTS = new Set([
   'youtube.com',
@@ -374,7 +387,7 @@ export function buildToolTailReminder(policy, isNativeTool) {
 export function buildCanonicalPrompt(body, resolvedImages, decodedImageCache, compiledPolicy, maxImages = MAX_IMAGES) {
   const { messages: transcript, images } = collectImageInputs(body.messages, resolvedImages, decodedImageCache, resolveMaxImages(maxImages));
   const isNativeTool = Boolean(body.native_search || body.native_youtube);
-  if (body.native_search && images.length) fail('NATIVE_SEARCH_IMAGES_UNSUPPORTED');
+  if (body.native_search && images.some(item => item?.kind !== 'image')) fail('NATIVE_SEARCH_MEDIA_UNSUPPORTED');
   if (body.native_youtube && images.length) fail('NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
   const { systemText, userText } = flattenMessages(transcript, { maxChars: MAX_CHARS });
   if (body.native_search && Buffer.byteLength(userText) > 16 * 1024) fail('NATIVE_SEARCH_PROMPT_TOO_LARGE', 413);
@@ -484,7 +497,10 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
   if (resolved.native_search && resolved.native_youtube) fail('NATIVE_TOOL_CONFLICT');
   if (resolved.native_search || resolved.native_youtube) {
     const prefix = resolved.native_youtube ? 'NATIVE_YOUTUBE' : 'NATIVE_SEARCH';
-    if (!isNativeSearchModeAllowed(resolved.model, resolved.thinking_level)) fail(`UNSUPPORTED_${prefix}_MODE`);
+    const modeAllowed = resolved.native_youtube
+      ? isNativeYoutubeModeAllowed(resolved.model, resolved.thinking_level)
+      : isNativeSearchModeAllowed(resolved.model, resolved.thinking_level);
+    if (!modeAllowed) fail(`UNSUPPORTED_${prefix}_MODE`);
     if (response_format) fail(`${prefix}_RESPONSE_FORMAT_CONFLICT`);
     if ((payload.tools !== undefined && (!Array.isArray(payload.tools) || payload.tools.length)) || (payload.tool_choice !== undefined && payload.tool_choice !== 'auto') || payload.parallel_tool_calls !== undefined) fail(`${prefix}_TOOL_CONFLICT`);
     if (Array.isArray(payload.messages) && payload.messages.some(message => message?.role === 'tool' || message?.tool_calls !== undefined || message?.tool_call_id !== undefined)) fail(`${prefix}_TOOL_HISTORY_UNSUPPORTED`);

@@ -8,7 +8,7 @@ Zero-dependency OpenCode v1 & Magpie provider plugin connecting directly to Goog
 
 ## Upstream Source & Attribution / 来源仓库与致谢
 
-This repository is a native Magpie / OpenCode v1 plugin adaptation built directly on top of **[ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api)** by `shawtim` (MIT License), synced from commit [`bff13f9`](https://github.com/ShawTim/gemini-app2api/commit/bff13f9) (`v1.14.0`).
+This repository is a native Magpie / OpenCode v1 plugin adaptation built directly on top of **[ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api)** by `shawtim` (MIT License), synced from commit [`7cac661`](https://github.com/ShawTim/gemini-app2api/commit/7cac661) (`v1.14.1`).
 
 - **From `ShawTim/gemini-app2api` (`core/`, `LICENSE`, `DISCLAIMER.md`)**: Native HTTP/2 `RobinService/ProcessQuery` transport, protobuf codec, OAuth 2.0 loopback defaults, caller-validated tool protocol, OpenAI contract & usage accounting, structured output handling, image upload/download, outbound proxy support, and official quota/subscription decoding (`GetUsageInfo` + `GetUserStatus`). Synced via `scripts/sync-core.mjs`.
 - **Added for Magpie / OpenCode (`index.mjs`, `lib/`, `test/`)**: Zero-runtime-dependency OpenCode v1 & Magpie provider entrypoint, Magpie `auth.usage` / `auth.refresh` / `provider.models` hooks, dynamic `node:http2` proxy-aware transport, multi-account Google email/`uid` identity lookup, configurable `cloak_sheet` workaround for the upstream standalone-`sheet` hang, and offline Bun unit tests.

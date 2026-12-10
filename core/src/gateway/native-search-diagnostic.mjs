@@ -1,8 +1,16 @@
 import crypto from "node:crypto";
 import { TextDecoder } from "node:util";
 import { parse } from "../../native-wire/protobuf.mjs";
-import { NativeDirectProvider } from "../native-provider.mjs";
-import { MODEL_MODES, isNativeSearchModeAllowed, buildCanonicalPrompt } from "../openai-contract.mjs";
+import { NativeDirectProvider, EXECUTE_NATIVE_TURN } from "../native-provider.mjs";
+import {
+  CANONICAL_BUILT,
+  MODEL_MODES,
+  isNativeSearchModeAllowed,
+  isNativeYoutubeModeAllowed,
+  isNativeToolThinkingPromotionAllowed,
+  buildCanonicalPrompt,
+} from "../openai-contract.mjs";
+import { attachmentKindForMime } from "../../native-wire/robin-current.mjs";
 import { protocolError } from "../tool-protocol.mjs";
 import { decodeNativeSearchMetadata } from "./native-search-metadata.mjs";
 import { mapNativeSearchAnnotations, extractNativeSearchSources } from "./native-search-citations.mjs";
@@ -70,17 +78,21 @@ export async function runNativeSearchDiagnostic({
   timeoutMs = 180000,
   allowNativeTools = false,
   timing,
+  executeTurn,
 } = {}) {
   if (
     typeof getAccessToken !== "function" ||
     typeof openTurn !== "function" ||
     typeof deleteConversation !== "function" ||
+    (executeTurn !== undefined && typeof executeTurn !== "function") ||
     (toolMode !== "google" && toolMode !== "youtube_tool") ||
     typeof query !== "string" ||
     !query.trim() ||
     !validUtf8Query(query) ||
     Buffer.byteLength(query, "utf8") > 16 * 1024 ||
-    !isNativeSearchModeAllowed(model, thinkingLevel) ||
+    !(toolMode === "youtube_tool"
+      ? isNativeYoutubeModeAllowed(model, thinkingLevel)
+      : isNativeSearchModeAllowed(model, thinkingLevel)) ||
     !Number.isInteger(timeoutMs) ||
     timeoutMs < 1 ||
     timeoutMs > 180000 ||
@@ -102,16 +114,50 @@ export async function runNativeSearchDiagnostic({
   let sourceCount = 0;
   let wrapperFailure = null;
   let capturedToken = null;
+  let observedQuery = query;
   let observedConversationId = null;
   let conversationIdAmbiguous = false;
   const authManager = { getValidAccessToken: () => getAccessToken() };
   const diagnosticTransport = (token, options) => {
     capturedToken = token;
+    metadataFrames.length = 0;
+    matchedToolEvents.length = 0;
+    toolStatusCount = 0;
+    otherToolStatusCount = 0;
+    frameCount = 0;
+    lastTextFrameIndex = 0;
+    totalBytes = 0;
+    citationCount = 0;
+    sourceCount = 0;
+    wrapperFailure = null;
+    observedConversationId = null;
+    conversationIdAmbiguous = false;
+    const wireImages = options?.images ?? [];
+    if (!Array.isArray(wireImages)) {
+      throw protocolError("NATIVE_SEARCH_MEDIA_UNSUPPORTED", 400);
+    }
+    if (wireImages.length) {
+      if (isYoutubeMode) throw protocolError("NATIVE_YOUTUBE_IMAGES_UNSUPPORTED", 400);
+      if (!allowNativeTools || wireImages.some((img) => attachmentKindForMime(img?.mimeType) !== "image")) {
+        throw protocolError("NATIVE_SEARCH_MEDIA_UNSUPPORTED", 400);
+      }
+    }
+    if (typeof executeTurn === "function") {
+      const wireText = options?.messages?.[0]?.content;
+      if (typeof wireText !== "string" || !wireText.trim() || !validUtf8Query(wireText)) {
+        throw protocolError("INVALID_DIAGNOSTIC_INPUT", 400);
+      }
+      if (Buffer.byteLength(wireText, "utf8") > 16 * 1024) {
+        throw protocolError(isYoutubeMode ? "NATIVE_YOUTUBE_PROMPT_TOO_LARGE" : "NATIVE_SEARCH_PROMPT_TOO_LARGE", 413);
+      }
+      observedQuery = wireText;
+    }
     const turn = openTurn(token, {
       ...options,
-      messages: [{ role: "user", content: query }],
+      ...(typeof executeTurn === "function" ? {} : { messages: [{ role: "user", content: query }] }),
       temporaryChat: !isYoutubeMode,
       allowNativeTools,
+      ...(allowNativeTools ? { nativeToolMode: toolMode } : {}),
     });
     const events = (async function* () {
       for await (const event of turn.events) {
@@ -125,7 +171,7 @@ export async function runNativeSearchDiagnostic({
             (totalBytes += bytes.length) > MAX_WIRE_BYTES
           ) {
             wrapperFailure = "NATIVE_RESPONSE_LIMIT";
-            throw Object.assign(new Error(), { code: wrapperFailure });
+            throw protocolError(wrapperFailure, 502);
           }
           try {
             const outer = parse(bytes);
@@ -258,7 +304,7 @@ export async function runNativeSearchDiagnostic({
               error?.code && /^[A-Z0-9_]{1,80}$/.test(error.code)
                 ? error.code
                 : "INVALID_NATIVE_RESPONSE";
-            throw Object.assign(new Error(), { code: wrapperFailure });
+            throw protocolError(wrapperFailure, 502);
           }
         }
         yield event;
@@ -267,27 +313,29 @@ export async function runNativeSearchDiagnostic({
     return { ...turn, events };
   };
 
-  const provider = new NativeDirectProvider(authManager, {
-    openTurn: diagnosticTransport,
-    timeoutMs,
-    allowTextSnapshotReplacement: true,
-  });
   let report;
   try {
-    const result = await provider.runTurn(
-      "diagnostic",
-      {
-        model,
-        messages: [{ role: "user", content: query }],
-        thinking_level: thinkingLevel,
-      },
-      () => {},
-      { signal, ...(timing ? { timing } : {}) },
-    );
+    const result = typeof executeTurn === "function"
+      ? await executeTurn({ openTurn: diagnosticTransport, timeoutMs, signal, timing })
+      : await new NativeDirectProvider(authManager, {
+          openTurn: diagnosticTransport,
+          timeoutMs,
+          allowTextSnapshotReplacement: true,
+        }).runTurn(
+          "diagnostic",
+          {
+            model,
+            messages: [{ role: "user", content: query }],
+            thinking_level: thinkingLevel,
+          },
+          () => {},
+          { signal, ...(timing ? { timing } : {}) },
+        );
     const expectedMode = Object.hasOwn(MODEL_MODES, model) ? MODEL_MODES[model] : null;
-    // Upstream may promote Hydrogen native tool thinking_level 0 to 1.
+    // Upstream may promote thinking_level 0 to 1 on allowed native tool modes
+    // (Hydrogen for Google/YouTube; Neon for Google Search).
     const thinkingOk =
-      allowNativeTools && model === "gemini-hydrogen" && thinkingLevel === 0
+      allowNativeTools && isNativeToolThinkingPromotionAllowed(toolMode, model, thinkingLevel)
         ? (result.thinkingLevel === 0 || result.thinkingLevel === 1)
         : result.thinkingLevel === thinkingLevel;
     if (result.resolvedModeCategory !== expectedMode || !thinkingOk) {
@@ -300,7 +348,7 @@ export async function runNativeSearchDiagnostic({
       report = {
         ok: true,
         answer: result.content,
-        query,
+        query: observedQuery,
         requestedModel: model,
         revisionCount: result.revisionCount,
         resolvedModeCategory: result.resolvedModeCategory,
@@ -406,7 +454,13 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
   const timeoutMs = context.timeoutMs ?? provider.timeoutMs;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) throw protocolError("INVALID_TIMEOUT", 400);
   const isYoutube = body.native_youtube === true;
-  const { messages } = buildCanonicalPrompt(body);
+  const built = body[CANONICAL_BUILT] ?? buildCanonicalPrompt(body);
+  const { messages, images } = built;
+  if (isYoutube && images.length) throw protocolError("NATIVE_YOUTUBE_IMAGES_UNSUPPORTED", 400);
+  if (!isYoutube && images.some((item) => item?.kind !== "image")) {
+    throw protocolError("NATIVE_SEARCH_MEDIA_UNSUPPORTED", 400);
+  }
+  const effectiveTimeoutMs = Math.min(timeoutMs, 180000);
   const report = await runNativeSearchDiagnostic({
     getAccessToken: () => provider.authManager.getValidAccessToken(accountId),
     openTurn: provider.openTurn,
@@ -416,9 +470,20 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     toolMode: isYoutube ? "youtube_tool" : "google",
     ...(provider.deleteConversation ? { deleteConversation: provider.deleteConversation } : {}),
     allowNativeTools: true,
-    timeoutMs: Math.min(timeoutMs, 180000),
+    timeoutMs: effectiveTimeoutMs,
     signal: context.signal,
     ...(context.timing ? { timing: context.timing } : {}),
+    executeTurn: ({ openTurn: wrappedOpenTurn, timeoutMs: turnTimeoutMs, signal, timing }) =>
+      provider[EXECUTE_NATIVE_TURN](accountId, body, () => {}, {
+        timeoutMs: turnTimeoutMs,
+        signal,
+        ...(timing ? { timing } : {}),
+        ...(context.nativeDiagnostic ? { nativeDiagnostic: context.nativeDiagnostic } : {}),
+        ...(context.accountTest === true ? { accountTest: true } : {}),
+        openTurn: wrappedOpenTurn,
+        allowTextSnapshotReplacement: true,
+        incremental: false,
+      }),
   });
   if (!report.ok) {
     const status =

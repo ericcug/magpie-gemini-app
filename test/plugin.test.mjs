@@ -392,6 +392,52 @@ describe('sanitizeChatRequest & cloakChatBody', () => {
     ]);
   });
 
+  test('native search accepts static images but rejects audio/video', () => {
+    const imageRequest = _internal.sanitizeChatRequest({
+      model: 'gemini-neon',
+      native_search: true,
+      thinking_level: 0,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'What is in this picture?' },
+            {
+              type: 'image_url',
+              image_url: { url: `data:image/png;base64,${VALID_PNG_BASE64}` },
+            },
+          ],
+        },
+      ],
+    });
+    expect(() =>
+      normalizeChatRequest(imageRequest.body, { allowAutoModel: true }),
+    ).not.toThrow();
+
+    const audioRequest = _internal.sanitizeChatRequest({
+      model: 'gemini-hydrogen',
+      native_search: true,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'What is in this audio?' },
+            {
+              type: 'input_audio',
+              input_audio: {
+                data: Buffer.from('ID3').toString('base64'),
+                format: 'mp3',
+              },
+            },
+          ],
+        },
+      ],
+    });
+    expect(() =>
+      normalizeChatRequest(audioRequest.body, { allowAutoModel: true }),
+    ).toThrow();
+  });
+
   test('respects a configurable image count limit', () => {
     const { body } = _internal.sanitizeChatRequest(
       {

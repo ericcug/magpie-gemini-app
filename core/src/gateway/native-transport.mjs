@@ -94,6 +94,7 @@ export function openDirectTurn(
     pingTimeoutMs = DEFAULT_HTTP2_PING_TIMEOUT_MS,
     signal,
     allowNativeTools = false,
+    nativeToolMode = null,
     emitHeaders = false,
     diagnostic,
     onHeaders,
@@ -130,6 +131,7 @@ export function openDirectTurn(
     temporaryChat,
     continuation,
     allowNativeTools,
+    nativeToolMode,
     clientMetadata: {
       clientType: 21,
       languageCode: "en",
