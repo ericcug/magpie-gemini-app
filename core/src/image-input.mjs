@@ -8,6 +8,12 @@ export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_TOTAL_IMAGE_BYTES = 256 * 1024 * 1024;
 export const MAX_IMAGE_URL_BYTES = Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 1024;
 export const MAX_TOTAL_IMAGE_URL_BYTES = Math.ceil(MAX_TOTAL_IMAGE_BYTES / 3) * 4 + MAX_IMAGES * 1024;
+export const SUPPORTED_IMAGE_MIMES = Object.freeze(
+  Object.keys(NATIVE_ATTACHMENT_EXTENSIONS).filter(mime => attachmentKindForMime(mime) === 'image'),
+);
+const SUPPORTED_IMAGE_MIME_SET = new Set(SUPPORTED_IMAGE_MIMES);
+export const MAX_GIF_BLOCKS = 16384;
+export const MAX_GIF_SUBBLOCKS = 262144;
 export const AUDIO_FORMAT_MIMES = Object.freeze({
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
@@ -131,6 +137,68 @@ function dimensions(bytes, mimeType) {
     }
     if (offset !== bytes.length || !pixels || (canvas && (canvas[0] !== pixels[0] || canvas[1] !== pixels[1]))) fail('INVALID_IMAGE_BYTES');
     return pixels;
+  }
+  if (mimeType === 'image/gif') {
+    if (bytes.length < 26) fail('INVALID_IMAGE_BYTES');
+    const header = bytes.toString('latin1', 0, 6);
+    if (header !== 'GIF87a' && header !== 'GIF89a') fail('INVALID_IMAGE_BYTES');
+    const width = bytes.readUInt16LE(6), height = bytes.readUInt16LE(8), packed = bytes[10];
+    if (!width || !height) fail('INVALID_IMAGE_BYTES');
+    let offset = 13 + ((packed & 0x80) ? 3 * (1 << ((packed & 0x07) + 1)) : 0);
+    if (offset >= bytes.length) fail('INVALID_IMAGE_BYTES');
+    let blocks = 0, subBlocks = 0, frameCount = 0, ended = false;
+    const skipSubBlocks = requireNonEmpty => {
+      let hasData = false;
+      while (offset < bytes.length) {
+        if (++subBlocks > MAX_GIF_SUBBLOCKS) fail('INVALID_IMAGE_BYTES');
+        const subLen = bytes[offset++];
+        if (subLen === 0) {
+          if (requireNonEmpty && !hasData) fail('INVALID_IMAGE_BYTES');
+          return;
+        }
+        if (offset + subLen > bytes.length) fail('INVALID_IMAGE_BYTES');
+        hasData = true;
+        offset += subLen;
+      }
+      fail('INVALID_IMAGE_BYTES');
+    };
+    while (offset < bytes.length) {
+      if (++blocks > MAX_GIF_BLOCKS) fail('INVALID_IMAGE_BYTES');
+      const introducer = bytes[offset++];
+      if (introducer === 0x3b) {
+        if (!frameCount || offset !== bytes.length) fail('INVALID_IMAGE_BYTES');
+        ended = true;
+        break;
+      }
+      if (introducer === 0x2c) {
+        if (offset + 9 > bytes.length) fail('INVALID_IMAGE_BYTES');
+        const left = bytes.readUInt16LE(offset), top = bytes.readUInt16LE(offset + 2);
+        const imgW = bytes.readUInt16LE(offset + 4), imgH = bytes.readUInt16LE(offset + 6), imgPacked = bytes[offset + 8];
+        offset += 9;
+        if (!imgW || !imgH || left + imgW > width || top + imgH > height) fail('INVALID_IMAGE_BYTES');
+        if (imgPacked & 0x80) offset += 3 * (1 << ((imgPacked & 0x07) + 1));
+        if (offset >= bytes.length) fail('INVALID_IMAGE_BYTES');
+        const minCodeSize = bytes[offset++];
+        if (minCodeSize < 2 || minCodeSize > 8) fail('INVALID_IMAGE_BYTES');
+        skipSubBlocks(true);
+        frameCount++;
+        continue;
+      }
+      if (introducer === 0x21) {
+        if (offset >= bytes.length) fail('INVALID_IMAGE_BYTES');
+        const label = bytes[offset++];
+        if (label === 0xf9) {
+          if (offset + 6 > bytes.length || bytes[offset] !== 4 || bytes[offset + 5] !== 0) fail('INVALID_IMAGE_BYTES');
+          offset += 6;
+          continue;
+        }
+        skipSubBlocks(false);
+        continue;
+      }
+      fail('INVALID_IMAGE_BYTES');
+    }
+    if (!ended) fail('INVALID_IMAGE_BYTES');
+    return [width, height];
   }
   fail('UNSUPPORTED_IMAGE_FORMAT');
 }
@@ -325,8 +393,8 @@ export function decodeImageDataUrl(url) {
   if (typeof url !== 'string') fail('INVALID_IMAGE_URL');
   if (!url.startsWith('data:')) fail('UNSUPPORTED_IMAGE_URL');
   if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('IMAGE_TOO_LARGE', 413);
-  const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]*={0,2})$/i.exec(url);
-  if (!match || !hasCanonicalBase64Tail(match[2])) fail('INVALID_IMAGE_DATA_URL');
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/]*={0,2})$/i.exec(url);
+  if (!match || !SUPPORTED_IMAGE_MIME_SET.has(match[1].toLowerCase()) || !hasCanonicalBase64Tail(match[2])) fail('INVALID_IMAGE_DATA_URL');
   const b64 = match[2];
   const pad = b64.charCodeAt(b64.length - 1) === 61 ? (b64.charCodeAt(b64.length - 2) === 61 ? 2 : 1) : 0;
   const mimeType = match[1].toLowerCase(), data = Buffer.from(b64, 'base64');

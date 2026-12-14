@@ -7,10 +7,17 @@ import { fault } from './oauth-client-defaults.mjs';
 export const SUBSCRIPTION_FIELDS = Object.freeze({ nativeTier: 21, isForced: 29 });
 export const SUBSCRIPTION_CAPABILITY_USER_TIER = 529;
 const TIERS = Object.freeze({ 1: 'free', 2: 'pro', 3: 'ultra', 4: 'plus', 5: 'ultra_neon' });
-// Confirmed Free and Plus accounts are excluded from Carbon by default; Pro and Ultra accounts are eligible (actual entitlement is still verified upstream per account).
+// Confirmed Free and Plus accounts are excluded from Neon and Carbon by default;
+// Pro and Ultra accounts are eligible (actual entitlement is still verified upstream per account).
+export const NEON_EXCLUDED_TIERS = Object.freeze(['free', 'plus']);
 export const CARBON_EXCLUDED_TIERS = Object.freeze(['free', 'plus']);
+const NEON_EXCLUDED_TIER_SET = new Set(NEON_EXCLUDED_TIERS);
 const CARBON_EXCLUDED_TIER_SET = new Set(CARBON_EXCLUDED_TIERS);
+export const isNeonExcludedTier = (tier) => typeof tier === 'string' && NEON_EXCLUDED_TIER_SET.has(tier);
 export const isCarbonExcludedTier = (tier) => typeof tier === 'string' && CARBON_EXCLUDED_TIER_SET.has(tier);
+export const isModelExcludedForTier = (model, tier) =>
+  (model === 'gemini-neon' && isNeonExcludedTier(tier)) ||
+  (model === 'gemini-carbon' && isCarbonExcludedTier(tier));
 const NAMES = Object.freeze({ 0: 'TIER_UNSPECIFIED', 1: 'BASIC_USER', 2: 'TIER1', 3: 'TIER2', 4: 'LITE_USER', 5: 'TIER_NEON' });
 const CODES = new Set(['SUBSCRIPTION_CREDENTIAL_REQUIRED', 'INVALID_SUBSCRIPTION_TIMEOUT', 'INVALID_SUBSCRIPTION_METADATA',
   'SUBSCRIPTION_CANCELLED', 'SUBSCRIPTION_TIMEOUT', 'SUBSCRIPTION_STREAM_RESET', 'SUBSCRIPTION_RATE_LIMITED',

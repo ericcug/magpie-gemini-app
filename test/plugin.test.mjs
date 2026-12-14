@@ -170,7 +170,6 @@ describe('Entry export hygiene & hooks', () => {
       auth: { type: 'oauth', access: 'tok', subscriptionTier: 'plus' },
     });
     expect(Object.keys(plusModels)).toEqual([
-      'gemini-neon',
       'gemini-hydrogen',
       'gemini-flash-lite',
       'gemini-auto',
@@ -297,8 +296,11 @@ describe('sanitizeChatRequest & cloakChatBody', () => {
     expect(body.messages[1].content[1].image_url.detail).toBe('auto');
     expect(body.messages[1].content[2].image_url.url).toStartWith('data:image/png;base64,');
     expect(body.messages[1].content[3]).toEqual({
-      type: 'text',
-      text: '[Image omitted: unsupported format image/gif]',
+      type: 'image_url',
+      image_url: {
+        url: 'data:image/gif;base64,R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=',
+        detail: 'auto',
+      },
     });
     expect(body.tools[0].function.description).toBe(
       'Edit a she\u200bet and sheets in spreadsheet',
