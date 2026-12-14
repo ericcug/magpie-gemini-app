@@ -8,7 +8,7 @@ Zero-dependency OpenCode v1 & Magpie provider plugin connecting directly to Goog
 
 ## Upstream Source & Attribution / 来源仓库与致谢
 
-This repository is a native Magpie / OpenCode v1 plugin adaptation built directly on top of **[ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api)** by `shawtim` (MIT License), synced from commit [`c701967`](https://github.com/ShawTim/gemini-app2api/commit/c701967) (`v1.14.3`).
+This repository is a native Magpie / OpenCode v1 plugin adaptation built directly on top of **[ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api)** by `shawtim` (MIT License), synced from commit [`2bb9782`](https://github.com/ShawTim/gemini-app2api/commit/2bb9782) (`v1.15.0`).
 
 - **From `ShawTim/gemini-app2api` (`core/`, `LICENSE`, `DISCLAIMER.md`)**: Native HTTP/2 `RobinService/ProcessQuery` transport, protobuf codec, OAuth 2.0 loopback defaults, caller-validated tool protocol, OpenAI contract & usage accounting, structured output handling, image upload/download, outbound proxy support, and official quota/subscription decoding (`GetUsageInfo` + `GetUserStatus`). Synced via `scripts/sync-core.mjs`.
 - **Added for Magpie / OpenCode (`index.mjs`, `lib/`, `test/`)**: Zero-runtime-dependency OpenCode v1 & Magpie provider entrypoint, Magpie `auth.usage` / `auth.refresh` / `provider.models` hooks, dynamic `node:http2` proxy-aware transport, multi-account Google email/`uid` identity lookup, configurable `cloak_sheet` workaround for the upstream standalone-`sheet` hang, and offline Bun unit tests.
@@ -23,7 +23,7 @@ GEMINI_APP2API_ROOT=../gemini-app2api npm run sync-core
 npm test
 ```
 
-`GEMINI_APP2API_ROOT` defaults to the sibling `../gemini-app2api` checkout. After syncing, update the commit/version in this section and the header comment of `scripts/sync-core.mjs`.
+`GEMINI_APP2API_ROOT` defaults to the sibling `../gemini-app2api` checkout. `package.json`'s `version` follows the upstream release, and the synced commit/version references in this README and in the header of `scripts/sync-core.mjs` are rewritten automatically.
 
 ## Features
 

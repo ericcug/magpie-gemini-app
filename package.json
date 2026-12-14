@@ -1,6 +1,6 @@
 {
   "name": "opencode-gemini-app-auth",
-  "version": "0.1.0",
+  "version": "1.15.0",
   "description": "Zero-dependency native HTTP/2 Google Gemini App provider plugin for Magpie and OpenCode (official quota windows, multi-account pooling, caller-validated tools, structured outputs, and image inputs).",
   "type": "module",
   "main": "./index.mjs",
