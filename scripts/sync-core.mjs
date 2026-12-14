@@ -1,16 +1,39 @@
-// Syncs shared protocol/wire core modules from upstream:
-// https://github.com/ShawTim/gemini-app2api (MIT License, last synced: c701967 / v1.14.3)
+// Syncs shared protocol/wire core modules from the upstream remote:
+// https://github.com/ShawTim/gemini-app2api (MIT License)
+//
+// Source of truth is this repository's `upstream/main` branch, exported with
+// `git archive`. Set GEMINI_APP2API_ROOT to read from a local checkout instead.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
-const sourceRoot = path.resolve(
-  process.env.GEMINI_APP2API_ROOT || path.join(pkgRoot, '..', 'gemini-app2api'),
-);
 const coreRoot = path.join(pkgRoot, 'core');
+
+function git(args, options = {}) {
+  return execFileSync('git', ['-C', pkgRoot, ...args], {
+    maxBuffer: 256 * 1024 * 1024,
+    ...options,
+  });
+}
+
+// Export the upstream branch into a temp directory so no sibling clone is needed.
+function exportUpstream(ref) {
+  git(['fetch', '--prune', '--tags', 'upstream'], { stdio: 'inherit' });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-app2api-'));
+  process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
+  const archive = git(['archive', '--format=tar', ref]);
+  execFileSync('tar', ['-x', '-C', dir], { input: archive });
+  return dir;
+}
+
+const sourceRoot = process.env.GEMINI_APP2API_ROOT
+  ? path.resolve(process.env.GEMINI_APP2API_ROOT)
+  : exportUpstream(process.env.GEMINI_UPSTREAM_REF || 'upstream/main');
 
 export const CORE_FILES = [
   'native-wire/consumer-tool-codec.mjs',
