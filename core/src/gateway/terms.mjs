@@ -1,30 +1,42 @@
 // Native Gemini main-service terms only. Triggered by a user-initiated OAuth login.
 import crypto from "node:crypto";
 import { parse, lengthDelimited as message, varintField as integer } from "../../native-wire/protobuf.mjs";
-import { GrpcMessageReader, frameGrpcMessage, buildRequestMetadata, GATEWAY_USER_AGENT } from "../../native-wire/robin-current.mjs";
+import { GrpcMessageReader, frameGrpcMessage, buildRequestMetadata } from "../../native-wire/robin-current.mjs";
 import { decodeGrpcMessage, sanitizeUpstreamMessage } from "./native-evidence.mjs";
-import { connectHttp2 } from "./outbound-proxy.mjs";
+import { connectHttp2, resolveOutboundUserAgent } from "./outbound-proxy.mjs";
 export const TERMS_VERSION_RPC = "/assistant.mobile.robin.RobinService/GetTermsOfServiceVersion";
 export const TERMS_ACCEPT_RPC = "/assistant.mobile.robin.RobinService/AcceptTermsOfService";
 const origin = "https://robinfrontend-pa.googleapis.com";
 const fail = (code, status = 502) => Object.assign(new Error(code), { code, status });
 const SAFE = new Set(["TOS_CREDENTIAL_REQUIRED", "TOS_CANCELLED", "TOS_TIMEOUT", "TOS_RATE_LIMITED", "TOS_AUTH_REJECTED", "TOS_HTTP_REJECTED", "TOS_INVALID_STATUS", "TOS_PRECONDITION_REQUIRED", "TOS_UPSTREAM_REJECTED", "TOS_CONNECTION_FAILED", "TOS_STREAM_RESET", "TOS_STREAM_FAILED", "TOS_STREAM_CLOSED_EARLY", "TOS_RESPONSE_TOO_LARGE", "TOS_INVALID_RESPONSE", "TOS_INCOMPLETE_RESPONSE", "TOS_VERSION_MISSING", "TOS_COMPLETION_FAILED"]);
 export const termsFailureCode = error => SAFE.has(error?.code) ? error.code : "TOS_COMPLETION_FAILED";
-export async function termsRpc(accessToken, rpc, payload, { signal, timeoutMs = 10000, connect = connectHttp2 } = {}) {
+export async function termsRpc(accessToken, rpc, payload, { signal, timeoutMs = 10000, connect = connectHttp2, userAgent = resolveOutboundUserAgent() } = {}) {
   if (![TERMS_VERSION_RPC, TERMS_ACCEPT_RPC].includes(rpc) || !Buffer.isBuffer(payload) || payload.length > 4096) throw fail("TOS_INVALID_RESPONSE");
   if (typeof accessToken !== "string" || !accessToken || accessToken.length > 65536 || /\s/.test(accessToken)) throw fail("TOS_CREDENTIAL_REQUIRED", 401);
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15000) throw fail("TOS_INVALID_RESPONSE", 400);
   if (signal?.aborted) throw fail("TOS_CANCELLED", 499);
   return new Promise((resolve, reject) => {
-    let client, request, timer, settled = false, httpStatus = null, grpcStatus = null, upstreamMessage = null, received = 0;
+    let client, request, timer, settled = false, httpStatus = null, grpcStatus = null, upstreamMessage = null, rstCode = null, transportClosedEarly = false, received = 0;
     const payloads = [], reader = new GrpcMessageReader({ maxBytes: 512 * 1024 });
     const finish = (error, result) => {
       if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener("abort", abort);
       try { request?.close(); } catch {} try { client?.destroy(); } catch {}
-      if (error) { error.termsEvidence = safeTermsEvidence({ operation: rpc === TERMS_VERSION_RPC ? "version" : "accept", upstreamHttpStatus: httpStatus, grpcStatus, upstreamMessage }); reject(error); } else resolve(result);
+      if (error) { error.termsEvidence = safeTermsEvidence({ operation: rpc === TERMS_VERSION_RPC ? "version" : "accept", upstreamHttpStatus: httpStatus, grpcStatus, upstreamMessage, rstCode }); reject(error); } else resolve(result);
     };
     const abort = () => finish(fail("TOS_CANCELLED", 499));
-    const reset = () => { if (Number.isInteger(request?.rstCode) && request.rstCode > 0) { finish(fail("TOS_STREAM_RESET")); return true; } return false; };
+    const watchSocket = socket => {
+      if (!socket || typeof socket.prependOnceListener !== "function") return;
+      socket.prependOnceListener("close", () => { if (!settled) transportClosedEarly = true; });
+    };
+    const reset = () => {
+      if (transportClosedEarly) { finish(fail("TOS_STREAM_CLOSED_EARLY")); return true; }
+      if (Number.isInteger(request?.rstCode) && request.rstCode > 0) {
+        rstCode = request.rstCode;
+        finish(fail("TOS_STREAM_RESET"));
+        return true;
+      }
+      return false;
+    };
     const status = headers => {
       if (headers["grpc-message"] !== undefined) upstreamMessage = decodeGrpcMessage(headers["grpc-message"]);
       if (headers[":status"] !== undefined) {
@@ -44,8 +56,11 @@ export async function termsRpc(accessToken, rpc, payload, { signal, timeoutMs = 
     };
     signal?.addEventListener("abort", abort, { once: true }); timer = setTimeout(() => finish(fail("TOS_TIMEOUT", 504)), timeoutMs);
     try {
-      client = connect(origin); client.on("error", () => finish(fail("TOS_CONNECTION_FAILED")));
-      request = client.request({ ":method": "POST", ":path": rpc, authorization: "Bearer " + accessToken, "content-type": "application/grpc", te: "trailers", "grpc-timeout": timeoutMs + "m", "user-agent": GATEWAY_USER_AGENT });
+      client = connect(origin);
+      watchSocket(client?.socket);
+      client.once?.("connect", (_session, socket) => watchSocket(socket));
+      client.on("error", () => finish(fail("TOS_CONNECTION_FAILED")));
+      request = client.request({ ":method": "POST", ":path": rpc, authorization: "Bearer " + accessToken, "content-type": "application/grpc", te: "trailers", "grpc-timeout": timeoutMs + "m", "user-agent": userAgent });
       request.on("response", status); request.on("trailers", status);
       request.on("data", chunk => {
         if (settled) return; received += chunk.length;
@@ -104,12 +119,13 @@ export async function acceptGoogleMainTerms(accessToken, { signal, timeoutMs, rp
   if (!Number.isSafeInteger(at) || at < 0) throw fail("TOS_INVALID_RESPONSE");
   // The native main-terms builder uses the numeric oneof setter (wire 6),
   // not the old standalone enum (wire 1). Locale is already in metadata.
+  const userAgent = resolveOutboundUserAgent();
   const body = Buffer.concat([
-    message(4, Buffer.from(GATEWAY_USER_AGENT)), integer(5, 21),
+    message(4, Buffer.from(userAgent)), integer(5, 21),
     integer(6, versionNo), message(7, termsMetadata(language)),
     message(10, Buffer.concat([integer(1, seconds), ...(nanos ? [integer(2, nanos)] : [])])),
   ]);
-  const rpcOptions = { signal, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+  const rpcOptions = { signal, ...(timeoutMs !== undefined ? { timeoutMs } : {}), userAgent };
   const accepted = fields(await rpc(accessToken, TERMS_ACCEPT_RPC, body, rpcOptions));
   one(accepted, 1, 2);
   return { status: "accepted", version: versionNo, legacyVersion: versionNo, versionResponseSha256: current.versionResponseSha256, acceptedAt: new Date(at).toISOString() };
@@ -124,5 +140,12 @@ export function safeTerms(value) {
 export function safeTermsEvidence(value) {
   if (!value || !["version", "accept"].includes(value.operation)) return null;
   const bounded = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max ? v : null;
-  return { operation: value.operation, upstreamHttpStatus: bounded(value.upstreamHttpStatus, 100, 599), grpcStatus: bounded(value.grpcStatus, 0, 16), upstreamMessage: sanitizeUpstreamMessage(value.upstreamMessage) };
+  const rstCode = bounded(value.rstCode, 1, 0xffffffff);
+  return {
+    operation: value.operation,
+    upstreamHttpStatus: bounded(value.upstreamHttpStatus, 100, 599),
+    grpcStatus: bounded(value.grpcStatus, 0, 16),
+    upstreamMessage: sanitizeUpstreamMessage(value.upstreamMessage),
+    ...(rstCode !== null ? { rstCode } : {}),
+  };
 }

@@ -6,6 +6,28 @@ import https from 'node:https';
 import http2 from 'node:http2';
 import net from 'node:net';
 import tls from 'node:tls';
+
+export const DEFAULT_OUTBOUND_USER_AGENT = 'node';
+const VALID_USER_AGENT_RE = /^[\x21-\x7e](?:[\x20-\x7e]{0,254}[\x21-\x7e])?$/;
+let warnedInvalidUserAgent = false;
+
+/** Single source of truth for Google outbound User-Agent (HTTP/2 gRPC, media, OAuth, ToS).
+ * Defaults to Node's built-in runtime token ('node'); operators may set printable-ASCII GEMINI_USER_AGENT.
+ */
+export function resolveOutboundUserAgent(env = process.env, { warn = env === process.env } = {}) {
+  const raw = env?.GEMINI_USER_AGENT;
+  if (typeof raw !== 'string') return DEFAULT_OUTBOUND_USER_AGENT;
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_OUTBOUND_USER_AGENT;
+  if (trimmed.length > 256 || !VALID_USER_AGENT_RE.test(trimmed)) {
+    if (warn && !warnedInvalidUserAgent) {
+      warnedInvalidUserAgent = true;
+      try { process.stderr.write('[gemini-app2api] Invalid GEMINI_USER_AGENT; using default User-Agent.\n'); } catch {}
+    }
+    return DEFAULT_OUTBOUND_USER_AGENT;
+  }
+  return trimmed;
+}
 import { Duplex, Readable } from 'node:stream';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
@@ -134,14 +156,25 @@ export function createConnectTunnel(
   signal?.addEventListener('abort', onAbort, { once: true });
 
   const transport = proxyUrl.protocol === 'https:' ? https : http;
+  const proxyHost = stripBrackets(proxyUrl.hostname);
   const req = transport.request({
-    host: stripBrackets(proxyUrl.hostname),
+    host: proxyHost,
     port: Number(proxyUrl.port) || Number(defaultPort(proxyUrl.protocol)),
     method: 'CONNECT',
     path: authority,
     headers,
     timeout: timeoutMs,
-    ...(proxyUrl.protocol === 'https:' ? { rejectUnauthorized, ...(ca ? { ca } : {}) } : {}),
+    ...(proxyUrl.protocol === 'https:'
+      ? {
+          agent: false,
+          // TLS to an https:// proxy must validate against the proxy host, never the
+          // CONNECT authority carried in headers.Host. Empty string disables SNI for IP
+          // literals per RFC 6066 while still validating against `host`.
+          servername: net.isIP(proxyHost) ? '' : proxyHost,
+          rejectUnauthorized,
+          ...(ca ? { ca } : {}),
+        }
+      : {}),
   });
 
   req.on('connect', (res, socket, head) => {
@@ -245,15 +278,24 @@ function normalizeHeaders(headers) {
   return out;
 }
 
+function ensureOutboundUserAgentHeader(headers, env) {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === 'user-agent') return headers;
+  }
+  headers['user-agent'] = resolveOutboundUserAgent(env);
+  return headers;
+}
+
 export async function fetchWithProxy(url, init = {}, { env = process.env, fetchImpl = fetch, tlsOptions = {} } = {}) {
+  const headers = ensureOutboundUserAgentHeader(normalizeHeaders(init.headers), env);
+  const effectiveInit = { ...init, headers };
   const proxyUrl = fetchImpl === fetch ? resolveOutboundProxy(url, env) : null;
-  if (!proxyUrl) return fetchImpl(url, init);
+  if (!proxyUrl) return fetchImpl(url, effectiveInit);
   const target = url instanceof URL ? url : new URL(url);
-  if (target.protocol !== 'https:') return fetchImpl(url, init);
+  if (target.protocol !== 'https:') return fetchImpl(url, effectiveInit);
   const targetHost = stripBrackets(target.hostname);
   const targetPort = Number(target.port) || 443;
   const body = normalizeRequestBody(init.body);
-  const headers = normalizeHeaders(init.headers);
   if (body && headers['content-length'] === undefined && headers['Content-Length'] === undefined) {
     headers['Content-Length'] = String(body.length);
   }
@@ -290,6 +332,11 @@ export async function fetchWithProxy(url, init = {}, { env = process.env, fetchI
       ALPNProtocols: ['http/1.1'],
       rejectUnauthorized: tlsOptions.rejectUnauthorized ?? true,
       ...(tlsOptions.ca ? { ca: tlsOptions.ca } : {}),
+    });
+    tunnel.on('error', (err) => done(err));
+    socket.on('error', (err) => done(err));
+    socket.on('close', () => {
+      if (!settled) done(new Error('PROXY_SOCKET_CLOSED'));
     });
     // Omit `agent` so Node uses `createConnection` directly instead of constructing a per-request Agent that ignores it.
     const req = https.request({
