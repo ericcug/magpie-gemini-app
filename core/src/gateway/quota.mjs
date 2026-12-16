@@ -169,6 +169,26 @@ export function safeQuota(value) {
 }
 export function quotaFailureCode(error) { return SAFE_ERRORS.has(error?.code) ? error.code : "QUOTA_REFRESH_FAILED"; }
 
+export function quotaUsageRowRank(row) {
+  const label = typeof row?.label === "string"
+    ? row.label.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/g, " ")
+    : "";
+  if (label === "current usage") return 0;
+  if (label === "weekly limit") return 1;
+  return 2;
+}
+
+/** Deterministically order Google GetUsageInfo usageRows:
+ * Current usage first, Weekly limit second, any other rows in original relative order.
+ */
+export function sortQuotaUsageRows(rows) {
+  if (!Array.isArray(rows) || rows.length <= 1) return Array.isArray(rows) ? [...rows] : [];
+  return rows
+    .map((row, index) => ({ row, index, rank: quotaUsageRowRank(row) }))
+    .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+    .map((entry) => entry.row);
+}
+
 export function mergeQuotaObservation(previous, observation) {
   const prior = safeQuota(previous), next = safeQuota(observation);
   if (next.source !== "official" || next.status !== "ok") return prior;
