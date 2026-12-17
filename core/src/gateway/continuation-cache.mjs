@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { fault } from "./oauth-client-defaults.mjs";
 import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-response-limits.mjs";
 import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.mjs";
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.mjs";
@@ -6,10 +7,79 @@ import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 128;
 export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 8;
+export const MIN_CONTINUATION_ENTRIES = 1;
+export const MAX_CONTINUATION_ENTRIES = 1024;
+export const PREFIX_CACHE_MAX_ENTRIES_ENV = "GATEWAY_PREFIX_CACHE_MAX_ENTRIES";
+export const PREFIX_CACHE_MAX_PER_OWNER_ENV = "GATEWAY_PREFIX_CACHE_MAX_PER_OWNER";
 export const DEFAULT_CONTINUATION_IDLE_TTL_MS = 25 * 60 * 1000;
 export const DEFAULT_CONTINUATION_MAX_AGE_MS = 60 * 60 * 1000;
 export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 64;
+export const PREFIX_CACHE_BYPASS_REASONS = Object.freeze([
+  "invalid_request",
+  "native_search",
+  "native_youtube",
+  "response_format",
+  "unsupported_model",
+  "media",
+  "tool_id_collision",
+  "trailing_assistant",
+]);
 export { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH };
+
+function parseBoundedPositiveIntEnv(raw, code) {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !/^\d{1,5}$/.test(raw.trim())) throw fault(code);
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < MIN_CONTINUATION_ENTRIES || value > MAX_CONTINUATION_ENTRIES) {
+    throw fault(code);
+  }
+  return value;
+}
+
+export function parsePrefixCacheMaxEntriesEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_ENTRIES");
+}
+
+export function parsePrefixCacheMaxPerOwnerEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_PER_OWNER");
+}
+
+export function resolvePrefixCacheLimits(limits = undefined) {
+  if (limits === undefined || limits === null) {
+    return {
+      maxEntries: DEFAULT_MAX_CONTINUATION_ENTRIES,
+      maxEntriesPerOwner: DEFAULT_MAX_CONTINUATION_PER_OWNER,
+    };
+  }
+  if (typeof limits !== "object" || Array.isArray(limits)) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES");
+  }
+  const { maxEntries, maxEntriesPerOwner } = limits;
+  if (
+    maxEntries !== undefined &&
+    (!Number.isSafeInteger(maxEntries) || maxEntries < MIN_CONTINUATION_ENTRIES || maxEntries > MAX_CONTINUATION_ENTRIES)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES");
+  }
+  const resolvedMaxEntries = maxEntries ?? DEFAULT_MAX_CONTINUATION_ENTRIES;
+  if (
+    maxEntriesPerOwner !== undefined &&
+    (!Number.isSafeInteger(maxEntriesPerOwner) || maxEntriesPerOwner < MIN_CONTINUATION_ENTRIES || maxEntriesPerOwner > resolvedMaxEntries)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_PER_OWNER");
+  }
+  const resolvedMaxPerOwner = maxEntriesPerOwner ?? Math.min(DEFAULT_MAX_CONTINUATION_PER_OWNER, resolvedMaxEntries);
+  return {
+    maxEntries: resolvedMaxEntries,
+    maxEntriesPerOwner: resolvedMaxPerOwner,
+  };
+}
+
+export function resolvePrefixCacheLimitsEnv(env = {}) {
+  const maxEntries = parsePrefixCacheMaxEntriesEnv(env[PREFIX_CACHE_MAX_ENTRIES_ENV]);
+  const maxEntriesPerOwner = parsePrefixCacheMaxPerOwnerEnv(env[PREFIX_CACHE_MAX_PER_OWNER_ENV]);
+  return resolvePrefixCacheLimits({ maxEntries, maxEntriesPerOwner });
+}
 
 function canonicalJsonValue(value) {
   if (Array.isArray(value)) return "[" + value.map(canonicalJsonValue).join(",") + "]";
@@ -60,19 +130,38 @@ function hashContinuationPrefix(policyHash, normalizedMessages) {
 
 /**
  * Shared single-source-of-truth planner for opt-in stateless-client Robin
- * continuation prefix caching (`temporaryChat: true`, Gateway Only).
+ * continuation prefix caching (`temporaryChat: true`, Gateway & standalone plugins).
  */
 export function buildContinuationPlan(body, { compiledPolicy } = {}) {
-  const ineligible = { eligible: false, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null, deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0, computeNextPrefixHash: () => null };
-  if (!body || typeof body !== "object") return ineligible;
-  if (body.store === false || body.native_search || body.native_youtube || body.response_format) return ineligible;
+  const makeIneligible = (bypassReason) => ({
+    eligible: false,
+    bypassReason,
+    canHit: false,
+    canSeed: false,
+    lastAssistantIdx: -1,
+    prefixHash: null,
+    deltaMessages: null,
+    deltaPrompt: null,
+    fullPromptChars: 0,
+    deltaPromptChars: 0,
+    computeNextPrefixHash: () => null,
+  });
+  if (!body || typeof body !== "object") return makeIneligible("invalid_request");
+  // `store: false` only declines OpenAI-style stored responses (which this gateway never
+  // offers); it does not opt out of the ephemeral RAM continuation cursor. The admin UI
+  // discloses that enabling prefix caching reuses cursors for store:false requests.
+  if (body.native_search) return makeIneligible("native_search");
+  if (body.native_youtube) return makeIneligible("native_youtube");
+  if (body.response_format) return makeIneligible("response_format");
   const resolvedModel = canonicalModel(body.model);
-  if (resolvedModel === "gemini-auto" || !NATIVE_MODELS.includes(resolvedModel)) return ineligible;
-  if (!Array.isArray(body.messages) || body.messages.length === 0) return ineligible;
+  if (resolvedModel === "gemini-auto" || !NATIVE_MODELS.includes(resolvedModel)) return makeIneligible("unsupported_model");
+  if (!Array.isArray(body.messages) || body.messages.length === 0) return makeIneligible("invalid_request");
   const seenNormalizedCallIds = new Map();
   for (const msg of body.messages) {
     if (Array.isArray(msg?.content)) {
-      if (msg.content.some((part) => part?.type === "image_url" || part?.type === "input_image" || part?.type === "input_audio" || part?.type === "video_url" || part?.type === "file" || part?.type === "input_file")) return ineligible;
+      if (msg.content.some((part) => part?.type === "image_url" || part?.type === "input_image" || part?.type === "input_audio" || part?.type === "video_url" || part?.type === "file" || part?.type === "input_file")) {
+        return makeIneligible("media");
+      }
     }
     if (msg?.role === "assistant" && Array.isArray(msg.tool_calls)) {
       for (const call of msg.tool_calls) {
@@ -80,13 +169,13 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
         if (typeof rawId !== "string") continue;
         const normId = normalizeToolCallIdForPrefixKey(rawId);
         const prior = seenNormalizedCallIds.get(normId);
-        if (prior !== undefined && prior !== rawId) return ineligible;
+        if (prior !== undefined && prior !== rawId) return makeIneligible("tool_id_collision");
         seenNormalizedCallIds.set(normId, rawId);
       }
     }
   }
   const built = body[CANONICAL_BUILT] ?? null;
-  if (built?.images?.length > 0) return ineligible;
+  if (built?.images?.length > 0) return makeIneligible("media");
 
   let lastAssistantIdx = -1;
   for (let i = body.messages.length - 1; i >= 0; i--) {
@@ -95,10 +184,11 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
       break;
     }
   }
-  if (lastAssistantIdx === body.messages.length - 1) return ineligible;
+  if (lastAssistantIdx === body.messages.length - 1) return makeIneligible("trailing_assistant");
 
-  const policy = isCompiledToolPolicy(compiledPolicy)
-    ? compiledPolicy
+  const effectivePolicy = compiledPolicy ?? built?.policy;
+  const policy = isCompiledToolPolicy(effectivePolicy)
+    ? effectivePolicy
     : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto");
   const serializedTools = getCompiledSerializedTools(policy) ?? "[]";
   const identities = body[RESPONSE_TOOL_IDENTITIES];
@@ -160,6 +250,7 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
 
   return {
     eligible: true,
+    bypassReason: null,
     canHit,
     canSeed: true,
     lastAssistantIdx,
@@ -213,16 +304,16 @@ export class ContinuationCache {
   #evictions = 0;
   #savedWireBytes = 0;
 
-  constructor({
-    maxEntries = DEFAULT_MAX_CONTINUATION_ENTRIES,
-    maxEntriesPerOwner = DEFAULT_MAX_CONTINUATION_PER_OWNER,
-    idleTtlMs = DEFAULT_CONTINUATION_IDLE_TTL_MS,
-    maxAgeMs = DEFAULT_CONTINUATION_MAX_AGE_MS,
-    maxTurnsPerConversation = DEFAULT_MAX_TURNS_PER_CONVERSATION,
-    now = Date.now,
-  } = {}) {
-    this.maxEntries = maxEntries;
-    this.maxEntriesPerOwner = maxEntriesPerOwner;
+  constructor(options = undefined) {
+    const resolvedLimits = resolvePrefixCacheLimits(options);
+    const {
+      idleTtlMs = DEFAULT_CONTINUATION_IDLE_TTL_MS,
+      maxAgeMs = DEFAULT_CONTINUATION_MAX_AGE_MS,
+      maxTurnsPerConversation = DEFAULT_MAX_TURNS_PER_CONVERSATION,
+      now = Date.now,
+    } = options ?? {};
+    this.maxEntries = resolvedLimits.maxEntries;
+    this.maxEntriesPerOwner = resolvedLimits.maxEntriesPerOwner;
     this.idleTtlMs = idleTtlMs;
     this.maxAgeMs = maxAgeMs;
     this.maxTurnsPerConversation = maxTurnsPerConversation;
@@ -523,6 +614,7 @@ export class ContinuationCache {
       enabled: Boolean(enabled),
       entries: this.#byKey.size,
       maxEntries: this.maxEntries,
+      maxEntriesPerOwner: this.maxEntriesPerOwner,
       leased,
       hits: this.#hits,
       misses: this.#misses,
