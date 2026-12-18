@@ -8,6 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { parse } from '../native-wire/protobuf.mjs';
 import { decodeClientGenerateResponseFields, decodeContinuationResponse } from '../native-wire/robin-current.mjs';
 import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion } from './tool-protocol.mjs';
+import { resolvePromptToolLimits } from './prompt-tool-schema.mjs';
 import { MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.mjs';
 import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.mjs';
 import { safeNativeEvidence } from './gateway/native-evidence.mjs';
@@ -101,19 +102,27 @@ function one(fields, number) {
   if (found.length > 1) fail('INVALID_NATIVE_RESPONSE');
   return found[0];
 }
-function extractContinuationHandle(bytes) {
-  if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) return null;
+// Bounded, privacy-safe classification of why a 1014 continuation handle was
+// unusable. Long conversations grow the opaque payload past the 4 KiB cap, which
+// used to look exactly like "the upstream sent no handle at all" (seeds stay 0).
+function decodeContinuationHandle(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) return { handle: null, reason: null };
   let outer;
-  try { outer = parse(bytes); } catch { return null; }
+  try { outer = parse(bytes); } catch { return { handle: null, reason: null }; }
   const ext = outer.find(field => field.number === 1014 && field.wire === 2);
-  if (!ext) return null;
+  if (!ext) return { handle: null, reason: null };
   let decoded;
-  try { decoded = decodeContinuationResponse(ext.payload); } catch { return null; }
-  if (!decoded || !decoded.conversationId || !Buffer.isBuffer(decoded.bytes)) return null;
-  if (decoded.conversationId.length > MAX_CONVERSATION_ID_LENGTH || decoded.bytes.length === 0 || decoded.bytes.length > MAX_CONTINUATION_BYTES) {
-    return null;
+  try { decoded = decodeContinuationResponse(ext.payload); } catch { return { handle: null, reason: 'malformed_handle' }; }
+  if (!decoded || !Buffer.isBuffer(decoded.bytes)) return { handle: null, reason: 'malformed_handle' };
+  if (typeof decoded.conversationId !== 'string' || decoded.conversationId.length === 0 || decoded.conversationId.length > MAX_CONVERSATION_ID_LENGTH) {
+    return { handle: null, reason: 'invalid_conv_id' };
   }
-  return { conversationId: decoded.conversationId, bytes: decoded.bytes };
+  if (decoded.bytes.length === 0) return { handle: null, reason: 'malformed_handle' };
+  if (decoded.bytes.length > MAX_CONTINUATION_BYTES) return { handle: null, reason: 'handle_too_large' };
+  return { handle: { conversationId: decoded.conversationId, bytes: decoded.bytes }, reason: null };
+}
+function extractContinuationHandle(bytes) {
+  return decodeContinuationHandle(bytes).handle;
 }
 function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = false } = {}) {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
@@ -284,9 +293,16 @@ export class NativeDirectProvider {
   async runTurn(accountId, canonicalChatBody, onDelta = () => {}, context = {}) {
     const timeoutMs = context.timeoutMs ?? this.timeoutMs;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
+    const resolvedContextToolLimits = context.toolLimits === undefined ? undefined : resolvePromptToolLimits(context.toolLimits);
+    const effectiveToolLimits = resolvedContextToolLimits ?? canonicalChatBody?.[CANONICAL_BUILT]?.toolLimits;
+    const preToolLimitsMatch =
+      resolvedContextToolLimits === undefined ||
+      (canonicalChatBody?.[CANONICAL_BUILT]?.toolLimits?.tools === resolvedContextToolLimits.tools &&
+        canonicalChatBody?.[CANONICAL_BUILT]?.toolLimits?.declarationBytes === resolvedContextToolLimits.declarationBytes);
     const body =
       context.preNormalized === true &&
       canonicalChatBody?.[CANONICAL_BUILT]?.allowAutoModel === this.allowAutoModel &&
+      preToolLimitsMatch &&
       (!canonicalChatBody.native_search ||
         context.nativeSearchMaxPromptBytes === undefined ||
         canonicalChatBody?.[CANONICAL_BUILT]?.nativeSearchMaxPromptBytes === context.nativeSearchMaxPromptBytes)
@@ -294,6 +310,7 @@ export class NativeDirectProvider {
         : normalizeChatRequest(canonicalChatBody, {
             allowAutoModel: this.allowAutoModel,
             ...(context.nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes: context.nativeSearchMaxPromptBytes } : {}),
+            ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
             ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
           });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
@@ -343,8 +360,9 @@ export class NativeDirectProvider {
     if (allowTextSnapshotReplacement && body.tools.length) fail('NATIVE_TEXT_SNAPSHOT_TOOLS_FORBIDDEN', 400);
     const built = body[CANONICAL_BUILT];
     const effectiveSearchMaxBytes = context.nativeSearchMaxPromptBytes ?? built?.nativeSearchMaxPromptBytes;
-    const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice);
-    let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy, undefined, effectiveSearchMaxBytes);
+    const effectiveToolLimits = context.toolLimits ?? built?.toolLimits;
+    const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice, effectiveToolLimits);
+    let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy, undefined, effectiveSearchMaxBytes, effectiveToolLimits);
     const continuationRequest = context.continuation && Buffer.isBuffer(context.continuation.bytes) && typeof context.continuation.expectedConvId === 'string' && context.continuation.expectedConvId.length > 0
       ? context.continuation
       : null;
@@ -395,7 +413,7 @@ export class NativeDirectProvider {
     const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
     const attributionVerified = () => attributionMatches(observedAttribution);
     let snapshotId = null, revisionCount = 0, quotaObservation = null, quotaFrames = 0;
-    let capturedContinuation = null, observed1003ConvId = null, convIdConflict = false;
+    let capturedContinuation = null, observed1003ConvId = null, observed1014ConvId = null, convIdConflict = false, continuationHandleRejection = null;
     let continuationVerified = !continuationRequest;
     let emptyResponseReason = null, outputObserved = false, responseLimitReason = null, outputFailureReason = null;
     let firstVerifiedTextMarked = false;
@@ -744,8 +762,16 @@ export class NativeDirectProvider {
           }
           phase = 'decode';
           if (captureContinuation) {
-            const ext1014 = extractContinuationHandle(event.bytes);
+            const decoded1014 = decodeContinuationHandle(event.bytes);
+            const ext1014 = decoded1014.handle;
+            if (decoded1014.reason) {
+              // A frame carrying an unusable 1014 must fail closed: never keep an earlier
+              // cursor when the upstream has moved on to a handle we cannot store.
+              continuationHandleRejection = decoded1014.reason;
+              capturedContinuation = null;
+            }
             if (ext1014) {
+              continuationHandleRejection = null;
               if (continuationRequest) {
                 if (ext1014.conversationId !== continuationRequest.expectedConvId) {
                   try { turn?.cancel(); } catch {}
@@ -753,9 +779,13 @@ export class NativeDirectProvider {
                 }
                 continuationVerified = true;
               }
-              if (capturedContinuation && capturedContinuation.conversationId !== ext1014.conversationId) {
+              // Track the id separately from capturedContinuation: an unusable 1014 in
+              // between two valid ones clears the captured handle but must not hide the
+              // conversation switch.
+              if (observed1014ConvId && observed1014ConvId !== ext1014.conversationId) {
                 convIdConflict = true;
               }
+              observed1014ConvId = ext1014.conversationId;
               capturedContinuation = ext1014;
             }
           }
@@ -1125,6 +1155,17 @@ export class NativeDirectProvider {
         capturedContinuation !== null &&
         (!observed1003ConvId || observed1003ConvId === capturedContinuation.conversationId) &&
         (!continuationRequest || (continuationVerified && continuationRequest.expectedConvId === capturedContinuation.conversationId));
+      // A valid 1014 handle can still be withheld locally (suppressed trailing output,
+      // conversation-id conflict, or a non-wire-end finish). Naming that keeps
+      // "Google sent no handle" distinct from "we declined to commit it".
+      const withheldHandleRejection =
+        cleanWireComplete || continuationHandleRejection || !capturedContinuation
+          ? continuationHandleRejection
+          : convIdConflict || (observed1003ConvId && observed1003ConvId !== capturedContinuation.conversationId)
+            ? 'conv_mismatch'
+            : outputSuppressed
+              ? 'output_suppressed'
+              : 'incomplete';
       const result = {
         ...identity,
         resolvedModeCategory: observedMode,
@@ -1136,6 +1177,7 @@ export class NativeDirectProvider {
         thinkingLevel: observedThinking,
         continued: Boolean(continuationRequest),
         ...(cleanWireComplete ? { continuationHandle: { conversationId: capturedContinuation.conversationId, bytes: Buffer.from(capturedContinuation.bytes) } } : {}),
+        ...(!cleanWireComplete && withheldHandleRejection ? { continuationHandleRejection: withheldHandleRejection } : {}),
       };
       const effort = body.reasoning_effort ?? body.reasoning?.effort;
       if (effort !== undefined) result.requestedReasoningEffort = effort;

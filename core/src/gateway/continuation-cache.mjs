@@ -189,7 +189,7 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
   const effectivePolicy = compiledPolicy ?? built?.policy;
   const policy = isCompiledToolPolicy(effectivePolicy)
     ? effectivePolicy
-    : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto");
+    : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto", built?.toolLimits);
   const serializedTools = getCompiledSerializedTools(policy) ?? "[]";
   const identities = body[RESPONSE_TOOL_IDENTITIES];
   const policyHash = crypto.createHash("sha256").update(JSON.stringify({
@@ -277,6 +277,39 @@ function validHandle(convId, contBytes) {
   );
 }
 
+// Bounded, privacy-safe reasons a continuation cursor commit was refused. Only these
+// fixed strings ever leave the cache: never a conversation id, prompt or handle bytes.
+export const COMMIT_REJECTION_REASONS = Object.freeze(new Set([
+  "no_handle",
+  "handle_too_large",
+  "malformed_handle",
+  "output_suppressed",
+  "invalid_conv_id",
+  "no_next_hash",
+  "no_identity",
+  "guard_invalid",
+  "lease_stale",
+  "conv_mismatch",
+  "conv_leased",
+  "prefix_leased",
+  "owner_capacity",
+  "global_capacity",
+  "expired",
+  "aborted",
+  "incomplete",
+  "disabled",
+  "seed_not_armed",
+]));
+
+// Name the specific handle defect: a missing handle, one over the 4 KiB cap (long
+// conversations grow the opaque 1014 payload), or an unusable conversation id.
+function handleRejection(convId, contBytes) {
+  if (!Buffer.isBuffer(contBytes) || contBytes.length === 0) return "no_handle";
+  if (contBytes.length > MAX_CONTINUATION_BYTES) return "handle_too_large";
+  if (typeof convId !== "string" || convId.length === 0 || convId.length > MAX_CONVERSATION_ID_LENGTH) return "invalid_conv_id";
+  return "no_handle";
+}
+
 /**
  * RAM-only, bounded LRU single-writer leased conversation cursor store for
  * stateless-client Robin continuation prefix caching (`temporaryChat: true`).
@@ -303,6 +336,7 @@ export class ContinuationCache {
   #bypasses = 0;
   #evictions = 0;
   #savedWireBytes = 0;
+  #commitRejections = new Map();
 
   constructor(options = undefined) {
     const resolvedLimits = resolvePrefixCacheLimits(options);
@@ -447,7 +481,7 @@ export class ContinuationCache {
       contBytes: Buffer.from(entry.contBytes),
       turns: entry.turns,
       epoch: leaseGuard.epoch,
-      commit: ({ nextPrefixHash, nextContBytes, nextConvId, savedWireBytes = 0 } = {}) => {
+      commit: ({ nextPrefixHash, nextContBytes, nextConvId, savedWireBytes = 0, onReject = null } = {}) => {
         if (finished) return false;
         finished = true;
         if (
@@ -458,9 +492,18 @@ export class ContinuationCache {
           !validHandle(nextConvId, nextContBytes) ||
           nextConvId !== entry.convId
         ) {
+          // Classify BEFORE #deleteEntry, which sets entry.alive = false: computing the
+          // reason afterwards made every rejection collapse into "lease_stale".
+          const rejectReason =
+            !entry.alive || entry.generation !== generation ? "lease_stale"
+              : !this.#guardValid(leaseGuard, owner, entry.accountId) ? "guard_invalid"
+              : !nextPrefixHash ? "no_next_hash"
+              : !validHandle(nextConvId, nextContBytes) ? handleRejection(nextConvId, nextContBytes)
+              : "conv_mismatch";
           if (entry.alive && entry.generation === generation) {
             this.#deleteEntry(entry, false);
           }
+          if (typeof onReject === "function") onReject(rejectReason);
           return false;
         }
         const commitNow = this.now();
@@ -472,6 +515,7 @@ export class ContinuationCache {
           if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
             this.#savedWireBytes += Math.floor(savedWireBytes);
           }
+          if (typeof onReject === "function") onReject("expired");
           return false;
         }
         const nextKey = this.#hmac(owner, partition, nextPrefixHash);
@@ -508,34 +552,40 @@ export class ContinuationCache {
     };
   }
 
-  commitSeed({ owner, partition, accountId, nextPrefixHash, contBytes, convId, enabledEpoch = null, guard = null }) {
-    if (guard) {
-      if (!this.#guardValid(guard, owner, accountId)) return false;
-    } else if (enabledEpoch !== this.#epoch) {
+  commitSeed({ owner, partition, accountId, nextPrefixHash, contBytes, convId, enabledEpoch = null, guard = null, onReject = null }) {
+    const reject = (reason) => {
+      if (typeof onReject === "function") onReject(reason);
       return false;
+    };
+    if (guard) {
+      if (!this.#guardValid(guard, owner, accountId)) return reject("guard_invalid");
+    } else if (enabledEpoch !== this.#epoch) {
+      return reject("guard_invalid");
     }
-    if (!owner || !accountId || !nextPrefixHash || !validHandle(convId, contBytes)) return false;
+    if (!owner || !accountId) return reject("no_identity");
+    if (!nextPrefixHash) return reject("no_next_hash");
+    if (!validHandle(convId, contBytes)) return reject(handleRejection(convId, contBytes));
     const now = this.now();
     this.#purgeExpired(now);
 
     const existingConv = this.#byConvId.get(convId);
     if (existingConv) {
-      if (existingConv.leased) return false;
+      if (existingConv.leased) return reject("conv_leased");
       this.#deleteEntry(existingConv, false);
     }
 
     const key = this.#hmac(owner, partition, nextPrefixHash);
     const existingKey = this.#byKey.get(key);
     if (existingKey) {
-      if (existingKey.leased) return false;
+      if (existingKey.leased) return reject("prefix_leased");
       this.#deleteEntry(existingKey, false);
     }
 
     while ((this.#ownerCounts.get(owner) ?? 0) >= this.maxEntriesPerOwner) {
-      if (!this.#evictOldest(owner)) return false;
+      if (!this.#evictOldest(owner)) return reject("owner_capacity");
     }
     while (this.#byKey.size >= this.maxEntries) {
-      if (!this.#evictOldest(null)) return false;
+      if (!this.#evictOldest(null)) return reject("global_capacity");
     }
 
     const entry = {
@@ -565,6 +615,11 @@ export class ContinuationCache {
 
   recordBypass() {
     this.#bypasses++;
+  }
+
+  recordCommitRejection(reason) {
+    if (typeof reason !== "string" || !COMMIT_REJECTION_REASONS.has(reason)) return;
+    this.#commitRejections.set(reason, (this.#commitRejections.get(reason) ?? 0) + 1);
   }
 
   recordSavedWireBytes(bytes) {
@@ -622,6 +677,7 @@ export class ContinuationCache {
       fallbacks: this.#fallbacks,
       bypasses: this.#bypasses,
       evictions: this.#evictions,
+      ...(this.#commitRejections.size ? { commitRejections: Object.fromEntries(this.#commitRejections) } : {}),
       savedWireBytes: this.#savedWireBytes,
     };
   }
