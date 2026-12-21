@@ -8,7 +8,7 @@ Zero-dependency OpenCode v1 & Magpie provider plugin connecting directly to Goog
 
 ## Upstream Source & Attribution / 来源仓库与致谢
 
-This repository is a native Magpie / OpenCode v1 plugin adaptation built directly on top of **[ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api)** by `shawtim` (MIT License), synced from commit [`f90cfe5`](https://github.com/ShawTim/gemini-app2api/commit/f90cfe5) (`v1.17.1`).
+This repository is a native Magpie / OpenCode v1 plugin adaptation built directly on top of **[ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api)** by `shawtim` (MIT License), synced from commit [`f8be055`](https://github.com/ShawTim/gemini-app2api/commit/f8be055) (`v1.19.1`).
 
 - **From `ShawTim/gemini-app2api` (`core/`, `LICENSE`, `DISCLAIMER.md`)**: Native HTTP/2 `RobinService/ProcessQuery` transport, protobuf codec, OAuth 2.0 loopback defaults, caller-validated tool protocol, OpenAI contract & usage accounting, structured output handling, image upload/download, outbound proxy support, and official quota/subscription decoding (`GetUsageInfo` + `GetUserStatus`). Synced via `scripts/sync-core.mjs`.
 - **Added for Magpie / OpenCode (`index.mjs`, `lib/`, `test/`)**: Zero-runtime-dependency OpenCode v1 & Magpie provider entrypoint, Magpie `auth.usage` / `auth.refresh` / `provider.models` hooks, dynamic `node:http2` proxy-aware transport, multi-account Google email/`uid` identity lookup, configurable `cloak_sheet` workaround for the upstream standalone-`sheet` hang, and offline Bun unit tests.
@@ -41,11 +41,10 @@ npm test
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `gemini-neon` | Gemini Neon | `512,000` | `16,384` | `AI Pro` / `AI Ultra` / `Ultra/Neon` | Text, Image, Audio, Video, Tools, Reasoning (`minimal`–`xhigh`) |
 | `gemini-carbon` | Gemini Carbon | `512,000` | `16,384` | `AI Pro` / `AI Ultra` / `Ultra/Neon` | Text, Image, Audio, Video, Tools, Reasoning (`minimal`–`xhigh`) |
-| `gemini-hydrogen` | Gemini Hydrogen | `512,000` | `16,384` | Paid (`AI Plus` / `AI Pro` / `AI Ultra` / `Ultra/Neon`) | Text, Image, Audio, Video, Tools, Reasoning (`minimal`–`xhigh`) |
-| `gemini-flash-lite` | Gemini Flash Lite | `128,000` | `8,192` | Paid (`AI Plus` / `AI Pro` / `AI Ultra` / `Ultra/Neon`) | Text, Image, Audio, Video, Tools, Reasoning (`minimal`–`xhigh`) |
+| `gemini-helium` | Gemini Helium | `512,000` | `16,384` | Paid (`AI Plus` / `AI Pro` / `AI Ultra` / `Ultra/Neon`) | Text, Image, Audio, Video, Tools, Reasoning (`minimal`–`xhigh`) |
 | `gemini-auto` | Gemini Auto | `128,000` | `8,192` | All (`Free` & Paid) | Text, Image, Tools |
 
-Free accounts are automatically filtered to `gemini-auto`; `gemini-neon` and `gemini-carbon` are hidden from `Free` / `AI Plus` accounts by the `provider.models` hook.
+Retired model IDs remain supported as compatibility aliases (`gemini-hydrogen` → `gemini-helium`, `gemini-flash-lite` / `gemini-helium-low` → `gemini-auto`, `gemini-argon` → `gemini-neon`). Free accounts are automatically filtered to `gemini-auto`; `gemini-neon` and `gemini-carbon` are hidden from `Free` / `AI Plus` accounts by the `provider.models` hook.
 
 ## Configuration in Magpie
 
@@ -107,15 +106,15 @@ magpie plugin login gemini-app
 magpie quota gemini-app
 
 # Test connection
-magpie provider test gemini-app gemini-hydrogen
+magpie provider test gemini-app gemini-helium
 ```
 
 Then assign any model to an agent, e.g.:
 
 ```bash
-magpie pi gemini-app/gemini-hydrogen
+magpie pi gemini-app/gemini-helium
 magpie claude gemini-app/gemini-neon
-magpie codex gemini-app/gemini-hydrogen
+magpie codex gemini-app/gemini-helium
 ```
 
 ## Development & Tests

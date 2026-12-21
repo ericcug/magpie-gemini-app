@@ -1,5 +1,5 @@
 // Syncs shared protocol/wire core modules from upstream:
-// https://github.com/ShawTim/gemini-app2api (MIT License, last synced: f90cfe5 / v1.17.1)
+// https://github.com/ShawTim/gemini-app2api (MIT License, last synced: f8be055 / v1.19.1)
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,6 +40,7 @@ export const CORE_FILES = [
   'src/gateway/native-search-diagnostic.mjs',
   'src/gateway/native-search-metadata.mjs',
   'src/gateway/native-transport.mjs',
+  'src/gateway/native-unary.mjs',
   'src/gateway/output-recovery.mjs',
   'src/gateway/quota-failover.mjs',
   'src/gateway/quota-transport.mjs',

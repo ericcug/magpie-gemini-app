@@ -151,27 +151,25 @@ describe('Entry export hygiene & hooks', () => {
     expect(Object.keys(cfg.provider['gemini-app'].models)).toEqual([
       'gemini-neon',
       'gemini-carbon',
-      'gemini-hydrogen',
-      'gemini-flash-lite',
+      'gemini-helium',
       'gemini-auto',
     ]);
 
     const unauthModels = await hooks.provider.models(cfg.provider['gemini-app'], {});
-    expect(Object.keys(unauthModels)).toHaveLength(5);
+    expect(Object.keys(unauthModels)).toHaveLength(4);
     expect(unauthModels['gemini-neon'].api.npm).toBe('@ai-sdk/openai-compatible');
     expect(unauthModels['gemini-neon'].limit.context).toBe(512000);
 
     const proModels = await hooks.provider.models(cfg.provider['gemini-app'], {
       auth: { type: 'oauth', access: 'tok', subscriptionTier: 'pro' },
     });
-    expect(Object.keys(proModels)).toHaveLength(5);
+    expect(Object.keys(proModels)).toHaveLength(4);
 
     const plusModels = await hooks.provider.models(cfg.provider['gemini-app'], {
       auth: { type: 'oauth', access: 'tok', subscriptionTier: 'plus' },
     });
     expect(Object.keys(plusModels)).toEqual([
-      'gemini-hydrogen',
-      'gemini-flash-lite',
+      'gemini-helium',
       'gemini-auto',
     ]);
 
@@ -276,7 +274,7 @@ describe('sanitizeChatRequest & cloakChatBody', () => {
       cloakSheet: true,
     });
     expect(includeUsage).toBe(true);
-    expect(body.model).toBe('gemini-hydrogen');
+    expect(body.model).toBe('gemini-helium');
     expect(body.reasoning_effort).toBe('xhigh');
     expect(body.extra_body).toBeUndefined();
     expect(body.store).toBeUndefined();
