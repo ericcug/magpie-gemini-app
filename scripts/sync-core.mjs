@@ -1,5 +1,5 @@
 // Syncs shared protocol/wire core modules from upstream:
-// https://github.com/ShawTim/gemini-app2api (MIT License, last synced: 36effec / v1.20.0)
+// https://github.com/ShawTim/gemini-app2api (MIT License, last synced: fb43325 / v1.21.0)
 
 import fs from 'node:fs';
 import path from 'node:path';
